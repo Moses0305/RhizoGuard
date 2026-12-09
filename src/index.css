@@ -1,0 +1,95 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Outfit', system-ui, sans-serif;
+    --font-sans: 'DM Sans', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Sunlit Estuary Daylight Mode Backdrop & Card Elevation */
+.coastal-canvas {
+  background-color: #EFF6F4;
+  background-image:
+    radial-gradient(at 15% 0%, rgba(16, 185, 129, 0.08) 0px, transparent 50%),
+    radial-gradient(at 88% 12%, rgba(6, 182, 212, 0.08) 0px, transparent 45%);
+}
+
+/* Mangrove Canopy Night Dark Mode Backdrop */
+.dark .coastal-canvas {
+  background-color: #07171C;
+  background-image:
+    radial-gradient(at 18% 0%, rgba(16, 185, 129, 0.14) 0px, transparent 52%),
+    radial-gradient(at 85% 8%, rgba(6, 182, 212, 0.12) 0px, transparent 48%);
+}
+
+.estuarine-glass {
+  background-color: #FFFFFF;
+  border: 1px solid rgba(16, 185, 129, 0.16);
+  box-shadow: 0 4px 20px -4px rgba(15, 76, 58, 0.08), 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+.dark .estuarine-glass {
+  background-color: rgba(14, 38, 46, 0.86);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(45, 212, 191, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 28px -8px rgba(2, 12, 16, 0.6);
+}
+
+@keyframes tide-drift {
+  0% {
+    transform: translateX(0);
+  }
+  50% {
+    transform: translateX(-25%);
+  }
+  100% {
+    transform: translateX(0);
+  }
+}
+
+.animate-tide-wave {
+  animation: tide-drift 9s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-ping,
+  .animate-pulse,
+  .animate-tide-wave {
+    animation: none !important;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+  .print-only-container {
+    position: static !important;
+    width: 100% !important;
+    max-width: none !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "RhizoGuard",
+  "description": "AI-Assisted Mangrove Health & Coastal Telemetry Platform for monitoring Rhizophora apiculata restoration sites.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
