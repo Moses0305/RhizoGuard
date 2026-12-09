@@ -33,6 +33,7 @@ import {
   saveThemePreference,
   saveViewModePreference,
 } from './services/dataService';
+import { syncTelemetryToServer } from './services/aiClient';
 import type {
   ActiveTab,
   AlertThresholds,
@@ -90,6 +91,17 @@ export default function App() {
   useEffect(() => {
     saveViewModePreference(viewMode);
   }, [viewMode]);
+
+  // Keep server-side AI & MCP store synchronized with active dashboard state
+  useEffect(() => {
+    void syncTelemetryToServer({
+      readings,
+      captures,
+      alerts,
+      calibration,
+      thresholds,
+    });
+  }, [readings, captures, alerts, calibration, thresholds]);
 
   const addToast = useCallback(
     (severity: ToastNotification['severity'], title: string, message: string) => {
@@ -382,7 +394,7 @@ export default function App() {
               AI-Assisted Mangrove Health &amp; Coastal Telemetry Platform
             </p>
             <p className="mt-0.5 italic text-emerald-700 dark:text-emerald-300/80">
-              Site: Rhizophora apiculata Sanctuary
+              Site: Tawsan Mangrove Forest Ecopark
             </p>
           </div>
         </div>

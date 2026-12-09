@@ -428,7 +428,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                   LGU Incident &amp; Thesis Evaluation Summary
                 </h3>
                 <p className="text-xs text-slate-600 mt-0.5 font-mono">
-                  Station: RHIZO-STN-01 · Species: Rhizophora apiculata · {new Date().toLocaleString()}
+                  Site: Tawsan Mangrove Forest Ecopark · Station: RHIZO-STN-01 · Species: Rhizophora apiculata · {new Date().toLocaleString()}
                 </p>
               </div>
               <div className="flex items-center gap-2 no-print shrink-0">

@@ -6,10 +6,14 @@ import {
   Eye,
   EyeOff,
   ShieldAlert,
+  Sparkles,
   X,
 } from 'lucide-react';
 import type { DashboardViewMode } from '../services/dataService';
+import { runAiAssessment } from '../services/aiClient';
 import type {
+  AiAnalysisResult,
+  AiProviderTarget,
   VerificationStatus,
   VisionCapture,
   VisionCategoryFilter,
@@ -60,6 +64,10 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
   const [activeFilter, setActiveFilter] = useState<VisionCategoryFilter>('ALL');
   const [modalShowBoxes, setModalShowBoxes] = useState(true);
   const [notesDraft, setNotesDraft] = useState('');
+  const [aiProvider, setAiProvider] = useState<AiProviderTarget>('gpt-astra');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiResult, setAiResult] = useState<AiAnalysisResult | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
 
   const isEngineer = viewMode === 'engineer';
 
@@ -71,7 +79,26 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
   const openModal = (capture: VisionCapture) => {
     setNotesDraft(capture.verification_notes ?? '');
     setModalShowBoxes(true);
+    setAiResult(null);
+    setAiError(null);
     onSelectCapture(capture);
+  };
+
+  const handleAnalyzeCapture = async (capture: VisionCapture) => {
+    setAiLoading(true);
+    setAiError(null);
+    try {
+      const res = await runAiAssessment({
+        provider: aiProvider,
+        captureId: capture.id,
+        fallbackCapture: capture,
+      });
+      setAiResult(res);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Unable to run AI assessment.');
+    } finally {
+      setAiLoading(false);
+    }
   };
 
   const verificationBadgeClass = (status: VerificationStatus) => {
@@ -316,6 +343,86 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                   <span className="text-xs text-slate-600 dark:text-slate-300">
                     {getRecommendedAction(selectedCapture.mangrove_status)}
                   </span>
+                </div>
+
+                {/* GPT Astra / Claude Opus 5.5 Sighting Correlation */}
+                <div className="rounded-xl estuarine-glass p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                        AI Ecological Assessment
+                      </h4>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div
+                        role="group"
+                        aria-label="Select AI model for sighting analysis"
+                        className="inline-flex items-center rounded-lg border border-slate-300 dark:border-teal-400/20 bg-white dark:bg-[#07171C] p-0.5"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setAiProvider('gpt-astra')}
+                          className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                            aiProvider === 'gpt-astra'
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          GPT Astra
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAiProvider('claude-opus-5.5')}
+                          className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                            aiProvider === 'claude-opus-5.5'
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          Claude Opus 5.5
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={aiLoading}
+                        onClick={() => void handleAnalyzeCapture(selectedCapture)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60 transition-colors whitespace-nowrap"
+                      >
+                        <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                        {aiLoading ? 'Analyzing...' : 'Analyze Sighting'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {aiError && (
+                    <p className="text-xs text-rose-600 dark:text-rose-400">{aiError}</p>
+                  )}
+
+                  {aiResult && (
+                    <div className="space-y-2 pt-2 border-t border-slate-200/80 dark:border-teal-400/15 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                          {aiResult.provider === 'gpt-astra' ? 'GPT Astra' : 'Claude Opus 5.5'} (
+                          {aiResult.model})
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {aiResult.mode === 'live_ai' ? `Live · ${aiResult.latency_ms} ms` : 'Built-in Synthesis'}
+                        </span>
+                      </div>
+                      <p className="text-slate-800 dark:text-slate-100 leading-relaxed font-medium">
+                        {aiResult.summary}
+                      </p>
+                      <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                        {aiResult.hydrology_correlation}
+                      </p>
+                      {aiResult.status_note && (
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {aiResult.status_note}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 

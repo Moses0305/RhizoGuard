@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Bot,
   Camera,
   Check,
   Cloud,
@@ -9,11 +10,22 @@ import {
   RefreshCw,
   RotateCcw,
   Sliders,
+  Sparkles,
   Terminal,
   Zap,
 } from 'lucide-react';
 import type { DashboardViewMode } from '../services/dataService';
+import {
+  type AgentToolsResponse,
+  fetchAgentToolsManifest,
+  fetchAiCapabilities,
+  runAiAssessment,
+  testMcpEndpoint,
+} from '../services/aiClient';
 import type {
+  AiAnalysisResult,
+  AiCapabilities,
+  AiProviderTarget,
   AlertThresholds,
   CalibrationConfig,
   CloudIntegrationConfig,
@@ -140,6 +152,56 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
   const [cloudDraft, setCloudDraft] = useState<CloudIntegrationConfig>(cloudConfig);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [firmwareTab, setFirmwareTab] = useState<'json' | 'esp32' | 'rpi5'>('json');
+
+  // GPT Astra & Claude Opus 5.5 AI Bridge State
+  const [aiCaps, setAiCaps] = useState<AiCapabilities | null>(null);
+  const [agentManifest, setAgentManifest] = useState<AgentToolsResponse | null>(null);
+  const [selectedAiProvider, setSelectedAiProvider] = useState<AiProviderTarget>('gpt-astra');
+  const [aiTab, setAiTab] = useState<'gpt-astra' | 'claude-opus' | 'openapi'>('gpt-astra');
+  const [aiRunning, setAiRunning] = useState(false);
+  const [aiReport, setAiReport] = useState<AiAnalysisResult | null>(null);
+  const [mcpPreview, setMcpPreview] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void Promise.all([fetchAiCapabilities(), fetchAgentToolsManifest()]).then(([caps, manifest]) => {
+      if (!active) return;
+      if (caps) setAiCaps(caps);
+      if (manifest) setAgentManifest(manifest);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleRunSiteAssessment = async () => {
+    setAiRunning(true);
+    try {
+      const res = await runAiAssessment({ provider: selectedAiProvider });
+      setAiReport(res);
+      onNotifyToast(
+        'AI Assessment Ready',
+        `${res.provider === 'gpt-astra' ? 'GPT Astra' : 'Claude Opus 5.5'} (${res.model}) completed site synthesis.`
+      );
+    } catch (err) {
+      onNotifyToast(
+        'AI Assessment Error',
+        err instanceof Error ? err.message : 'Unable to contact server AI bridge.'
+      );
+    } finally {
+      setAiRunning(false);
+    }
+  };
+
+  const handleTestMcpTools = async () => {
+    try {
+      const res = await testMcpEndpoint('tools/list');
+      setMcpPreview(JSON.stringify(res, null, 2));
+      onNotifyToast('MCP Endpoint Verified', 'JSON-RPC tools/list responded from /api/ai/mcp.');
+    } catch {
+      onNotifyToast('MCP Test Failed', 'Could not reach /api/ai/mcp.');
+    }
+  };
 
   const compSalinity = calculateTemperatureCompensatedSalinity(simEc, simTemp).salinityPpt;
 
@@ -1007,6 +1069,248 @@ requests.post(
           </div>
         </section>
       </div>
+
+      {/* AI Agent & Model Integration Bridge (GPT Astra & Claude Opus 5.5) */}
+      <section className="rounded-2xl estuarine-glass p-5 space-y-5">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+              <Bot className="h-5 w-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                AI Model &amp; Agent Integration (GPT Astra &amp; Claude Opus 5.5)
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                Connect external AI models via server-side API proxy, OpenAPI 3.1 Actions, or Model Context Protocol (MCP). Configure <code className="font-mono">OPENAI_API_KEY</code> or <code className="font-mono">ANTHROPIC_API_KEY</code> in server environment Secrets.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {(aiCaps?.providers ?? [
+              { id: 'gpt-astra', label: 'GPT Astra', model: 'gpt-astra', configured: false },
+              { id: 'claude-opus-5.5', label: 'Claude Opus 5.5', model: 'claude-opus-5-5', configured: false },
+            ]).map((prov) => (
+              <span
+                key={prov.id}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold border whitespace-nowrap ${
+                  prov.configured
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                    : 'bg-teal-500/10 text-teal-800 dark:text-teal-200 border-teal-500/25'
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    prov.configured ? 'bg-emerald-500' : 'bg-teal-400'
+                  }`}
+                />
+                {prov.label}: {prov.configured ? 'Env Connected' : 'Ready (Standby)'}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+          {/* Left: Live Site Assessment Runner */}
+          <div className="xl:col-span-5 rounded-xl border border-emerald-900/10 dark:border-teal-400/15 bg-white/70 dark:bg-[#07171C]/80 p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                Test Live Diagnostic Proxy
+              </span>
+              <div
+                role="group"
+                aria-label="Target AI model"
+                className="inline-flex items-center rounded-lg border border-slate-300 dark:border-teal-400/20 bg-white dark:bg-[#0E262E] p-0.5"
+              >
+                {(
+                  [
+                    { id: 'gpt-astra', label: 'GPT Astra' },
+                    { id: 'claude-opus-5.5', label: 'Claude Opus 5.5' },
+                    { id: 'auto', label: 'Auto' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setSelectedAiProvider(item.id)}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      selectedAiProvider === item.id
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={aiRunning}
+                onClick={() => void handleRunSiteAssessment()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60 transition-colors whitespace-nowrap"
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                {aiRunning ? 'Running Assessment...' : 'Run Site Assessment'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleTestMcpTools()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-teal-400/25 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-teal-950/60 transition-colors whitespace-nowrap"
+              >
+                <Terminal className="h-3.5 w-3.5 shrink-0" />
+                Test MCP tools/list
+              </button>
+            </div>
+
+            {aiReport ? (
+              <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3.5 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                    {aiReport.provider === 'gpt-astra' ? 'GPT Astra' : 'Claude Opus 5.5'} · {aiReport.model}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    {aiReport.mode === 'live_ai' ? `Live · ${aiReport.latency_ms} ms` : 'Built-in Synthesis'}
+                  </span>
+                </div>
+                <p className="font-medium text-slate-900 dark:text-slate-100 leading-relaxed">
+                  {aiReport.summary}
+                </p>
+                <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {aiReport.ecological_diagnosis}
+                </p>
+                <ul className="list-disc pl-4 space-y-1 text-slate-700 dark:text-slate-200">
+                  {aiReport.recommended_actions.map((act, idx) => (
+                    <li key={idx}>{act}</li>
+                  ))}
+                </ul>
+                {aiReport.status_note && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1">
+                    {aiReport.status_note}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="rounded-xl border border-dashed border-slate-300 dark:border-teal-400/20 p-3.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Click <strong>Run Site Assessment</strong> to inspect the live hydrology &amp; vision synthesis from <code className="font-mono">/api/ai/analyze</code>, or click <strong>Test MCP tools/list</strong> to verify Claude Opus 5.5 &amp; GPT Astra tool definitions.
+              </div>
+            )}
+
+            {mcpPreview && (
+              <pre className="rounded-xl bg-slate-950 text-emerald-300 p-3 text-[11px] font-mono overflow-x-auto max-h-44">
+                {mcpPreview}
+              </pre>
+            )}
+          </div>
+
+          {/* Right: Copy-Ready Agent Integration Manifests */}
+          <div className="xl:col-span-7 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 dark:bg-[#061217] p-1 border border-slate-300/80 dark:border-teal-400/15">
+                {(
+                  [
+                    { id: 'gpt-astra', label: 'GPT Astra Tools' },
+                    { id: 'claude-opus', label: 'Claude Opus 5.5 / MCP' },
+                    { id: 'openapi', label: 'OpenAPI 3.1' },
+                  ] as const
+                ).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setAiTab(t.id)}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                      aiTab === t.id
+                        ? 'bg-white dark:bg-emerald-600 text-slate-900 dark:text-white'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const snippet =
+                    aiTab === 'gpt-astra'
+                      ? JSON.stringify(
+                          {
+                            model: agentManifest?.models.gpt_astra ?? 'gpt-astra',
+                            tools: agentManifest?.openai_tools ?? [],
+                          },
+                          null,
+                          2
+                        )
+                      : aiTab === 'claude-opus'
+                        ? JSON.stringify(
+                            {
+                              model: agentManifest?.models.claude_opus_5_5 ?? 'claude-opus-5-5',
+                              mcp: agentManifest?.mcp ?? { endpoint: '/api/ai/mcp' },
+                              tools: agentManifest?.anthropic_tools ?? [],
+                            },
+                            null,
+                            2
+                          )
+                        : `${window.location.origin}/api/openapi.json`;
+                  void handleCopy('ai-manifest', snippet);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-teal-400/25 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-teal-950/60 whitespace-nowrap"
+              >
+                {copiedId === 'ai-manifest' ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                Copy Integration Config
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 dark:border-teal-400/15 bg-slate-950 text-slate-100 overflow-hidden">
+              <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-800 bg-slate-900/90 text-xs font-mono text-emerald-300">
+                <span>
+                  {aiTab === 'gpt-astra'
+                    ? 'openai_gpt_astra_tools.json'
+                    : aiTab === 'claude-opus'
+                      ? 'claude_opus_5_5_mcp_and_tools.json'
+                      : 'openapi_endpoints.txt'}
+                </span>
+                <span className="text-slate-400">6 Agent Tools · 3 MCP Resources</span>
+              </div>
+              <pre className="p-3.5 text-[11px] font-mono leading-relaxed overflow-x-auto max-h-[260px]">
+                {aiTab === 'gpt-astra'
+                  ? JSON.stringify(
+                      {
+                        model: agentManifest?.models.gpt_astra ?? 'gpt-astra',
+                        endpoint: '/api/ai/analyze',
+                        tools: agentManifest?.openai_tools ?? [],
+                      },
+                      null,
+                      2
+                    )
+                  : aiTab === 'claude-opus'
+                    ? JSON.stringify(
+                        {
+                          model: agentManifest?.models.claude_opus_5_5 ?? 'claude-opus-5-5',
+                          mcp: agentManifest?.mcp ?? {
+                            protocol_version: '2024-11-05',
+                            endpoint: '/api/ai/mcp',
+                          },
+                          tools: agentManifest?.anthropic_tools ?? [],
+                        },
+                        null,
+                        2
+                      )
+                    : `# OpenAPI 3.1 Spec (Import into GPT Astra Actions)\nGET ${typeof window !== 'undefined' ? window.location.origin : ''}/api/openapi.json\n\n# Model Context Protocol (MCP JSON-RPC 2.0 for Claude Opus 5.5)\nPOST ${typeof window !== 'undefined' ? window.location.origin : ''}/api/ai/mcp\n\n# Unified Site Context Snapshot\nGET ${typeof window !== 'undefined' ? window.location.origin : ''}/api/ai/context\n\n# AI Diagnostic Synthesis Proxy (GPT Astra / Claude Opus 5.5)\nPOST ${typeof window !== 'undefined' ? window.location.origin : ''}/api/ai/analyze`}
+              </pre>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
   );
 };

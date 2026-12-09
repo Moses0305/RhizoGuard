@@ -168,3 +168,46 @@ export interface ThesisMetrics {
 }
 
 export type ActiveTab = 'overview' | 'vision' | 'alerts' | 'console';
+
+export type AiProviderTarget = 'auto' | 'gpt-astra' | 'claude-opus-5.5';
+
+export interface AiProviderStatus {
+  id: 'gpt-astra' | 'claude-opus-5.5';
+  label: string;
+  vendor: 'OpenAI' | 'Anthropic';
+  model: string;
+  configured: boolean;
+  endpointPath: string;
+}
+
+export interface AiCapabilities {
+  providers: AiProviderStatus[];
+  agentEndpoints: {
+    openapi: string;
+    tools: string;
+    mcp: string;
+    context: string;
+    analyze: string;
+    telemetryState: string;
+    telemetryIngest: string;
+  };
+  agentAuthRequired: boolean;
+}
+
+export interface AiAnalysisResult {
+  ok: boolean;
+  mode: 'live_ai' | 'preview_synthesis';
+  provider: 'gpt-astra' | 'claude-opus-5.5';
+  model: string;
+  latency_ms: number;
+  integration_status: 'connected' | 'server_key_required' | 'upstream_error';
+  status_note?: string;
+  summary: string;
+  ecological_diagnosis: string;
+  hydrology_correlation: string;
+  urgency_level: 'normal' | 'attention' | 'urgent';
+  recommended_actions: string[];
+  lgu_dispatch_note: string;
+  generated_at: string;
+}
+

@@ -5,7 +5,7 @@ import type {
   SensorReading,
   VisionCapture,
 } from '../types/telemetry';
-import { applyCalibration, DEFAULT_CALIBRATION, roundTo } from '../utils/telemetryLogic';
+import { applyCalibration, DEFAULT_CALIBRATION, roundTo } from '../utils/telemetryLogic.ts';
 
 export const STATION_ID = 'RHIZO-STN-01';
 
