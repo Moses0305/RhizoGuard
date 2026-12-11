@@ -652,7 +652,12 @@ export function authenticateAccountLogin(
 
   const user = store.auth.users.find((u) => u.username === username);
   if (!user || !verifyPasscodeHash(password, user.passwordHash)) {
-    return { ok: false, status: 401, error: 'Invalid email/username or password.' };
+    return {
+      ok: false,
+      status: 401,
+      error:
+        'Invalid email/username or password. If you have not registered on this host yet, click Create new account.',
+    };
   }
 
   const session = issueSessionToken(

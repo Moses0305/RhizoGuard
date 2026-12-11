@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { createRhizoGuardApp } from './createApp.ts';
 import {
   authenticateAccountLogin,
   authenticateRoleLogin,
@@ -508,6 +512,77 @@ test('registerUploadedPlantCapture validates safe images, shares healthy plants,
   assert.equal(/diagnos/i.test(unhealthyUpload.aiAnalysis?.summary ?? ''), false);
   assert.equal(store.auditLogs[0]?.action, 'UPLOAD_PLANT_PHOTO');
 });
+
+test('createRhizoGuardApp serverless handler serves Viewer & Account login without wildcard CORS', async () => {
+  const tmpStoreFile = path.join(os.tmpdir(), 'rhizoguard-store.json');
+  try {
+    if (fs.existsSync(tmpStoreFile)) fs.unlinkSync(tmpStoreFile);
+  } catch {
+    // Ignore cleanup errors
+  }
+
+  const { app } = createRhizoGuardApp({ isServerless: true });
+  const server = app.listen(0, '127.0.0.1');
+  try {
+    await new Promise<void>((resolve) => server.once('listening', resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const healthRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'https://untrusted.example.com' },
+    });
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get('access-control-allow-origin'), null);
+    const healthJson = (await healthRes.json()) as { ok: boolean; runtime: string };
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.runtime, 'serverless');
+
+    const viewerRes = await fetch(`${baseUrl}/api/auth/viewer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Moses', password: '12345' }),
+    });
+    assert.equal(viewerRes.status, 200);
+    const viewerJson = (await viewerRes.json()) as { ok: boolean; session?: { role: string } };
+    assert.equal(viewerJson.ok, true);
+    assert.equal(viewerJson.session?.role, 'VIEWER');
+
+    const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        displayName: 'Moses Admin',
+        username: 'moses.vercel@example.com',
+        password: 'Password#2026',
+        role: 'ADMIN',
+      }),
+    });
+    assert.equal(regRes.status, 201);
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'account',
+        username: 'moses.vercel@example.com',
+        password: 'Password#2026',
+      }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginJson = (await loginRes.json()) as { ok: boolean; session?: { role: string } };
+    assert.equal(loginJson.ok, true);
+    assert.equal(loginJson.session?.role, 'ADMIN');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    try {
+      if (fs.existsSync(tmpStoreFile)) fs.unlinkSync(tmpStoreFile);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+});
+
 
 
 

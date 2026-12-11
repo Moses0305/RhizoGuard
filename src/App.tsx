@@ -42,6 +42,7 @@ import {
 } from './services/dataService';
 import {
   acknowledgeAlertOnServer,
+  fetchTelemetryState,
   logoutSession,
   saveThresholdsToServer,
   sendServerHeartbeat,
@@ -173,33 +174,27 @@ export default function App() {
   }, [session]);
 
   const pullServerState = useCallback(async () => {
-    try {
-      const res = await fetch('/api/telemetry/state');
-      if (!res.ok) return;
-      const data = await res.json();
-      if (!data || !data.ok) return;
-      if (Array.isArray(data.readings)) {
-        setReadings(data.readings);
-        persistReadings(data.readings);
-      }
-      if (Array.isArray(data.captures)) {
-        setCaptures(data.captures);
-        persistCaptures(data.captures);
-      }
-      if (Array.isArray(data.alerts)) {
-        setAlerts(data.alerts);
-        persistAlerts(data.alerts);
-      }
-      if (Array.isArray(data.auditLogs)) {
-        setAuditLogs(data.auditLogs);
-        persistAuditLogs(data.auditLogs);
-      }
-      if (data.deviceStatus) {
-        setDeviceStatus(data.deviceStatus);
-        persistDeviceStatus(data.deviceStatus);
-      }
-    } catch {
-      // Non-blocking background state refresh
+    const data = await fetchTelemetryState();
+    if (!data || !data.ok) return;
+    if (Array.isArray(data.readings)) {
+      setReadings(data.readings);
+      persistReadings(data.readings);
+    }
+    if (Array.isArray(data.captures)) {
+      setCaptures(data.captures);
+      persistCaptures(data.captures);
+    }
+    if (Array.isArray(data.alerts)) {
+      setAlerts(data.alerts);
+      persistAlerts(data.alerts);
+    }
+    if (Array.isArray(data.auditLogs)) {
+      setAuditLogs(data.auditLogs);
+      persistAuditLogs(data.auditLogs);
+    }
+    if (data.deviceStatus) {
+      setDeviceStatus(data.deviceStatus);
+      persistDeviceStatus(data.deviceStatus);
     }
   }, []);
 
@@ -217,7 +212,7 @@ export default function App() {
     });
   }, [session?.role, readings, captures, alerts, calibration, thresholds, auditLogs, deviceStatus]);
 
-  // Live Server-Sent Events (SSE) subscription when authenticated
+  // Live Server-Sent Events (SSE) subscription when authenticated + 20s serverless poll fallback
   useEffect(() => {
     if (!session) return;
     const unsubscribe = subscribeTelemetryStream((evt) => {
@@ -239,7 +234,13 @@ export default function App() {
         void pullServerState();
       }
     });
-    return unsubscribe;
+    const fallbackTimer = window.setInterval(() => {
+      void pullServerState();
+    }, 20000);
+    return () => {
+      unsubscribe();
+      window.clearInterval(fallbackTimer);
+    };
   }, [session, pullServerState]);
 
   const addToast = useCallback(
