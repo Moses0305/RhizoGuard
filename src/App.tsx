@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   Camera,
-  Eye,
   LogOut,
   Moon,
   Shield,
@@ -68,7 +67,11 @@ import type {
   VerificationStatus,
   VisionCapture,
 } from './types/telemetry';
-import { applyCalibration, shouldDebounceAlert } from './utils/telemetryLogic';
+import {
+  applyCalibration,
+  formatHealthStatusLabel,
+  shouldDebounceAlert,
+} from './utils/telemetryLogic';
 
 interface RoleNavItem {
   id: ActiveTab;
@@ -78,12 +81,6 @@ interface RoleNavItem {
 }
 
 function getNavItemsForRole(role: UserRole): RoleNavItem[] {
-  if (role === 'VIEWER') {
-    return [
-      { id: 'overview', label: 'Sanctuary Home', mobileLabel: 'Home', icon: Sprout },
-      { id: 'vision', label: 'Camera Gallery', mobileLabel: 'Gallery', icon: Camera },
-    ];
-  }
   if (role === 'PERSONNEL') {
     return [
       { id: 'overview', label: 'Sanctuary Home', mobileLabel: 'Home', icon: Sprout },
@@ -112,17 +109,10 @@ function getRoleMeta(role: UserRole): {
         'bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 border-emerald-500/30',
     };
   }
-  if (role === 'PERSONNEL') {
-    return {
-      badgeLabel: 'Ranger',
-      hubSubtitle: 'Patrol & Verification Hub',
-      badgeClass: 'bg-teal-500/15 text-teal-800 dark:text-teal-200 border-teal-500/30',
-    };
-  }
   return {
-    badgeLabel: 'Viewer',
-    hubSubtitle: 'Public Sanctuary Monitor',
-    badgeClass: 'bg-cyan-500/15 text-cyan-800 dark:text-cyan-200 border-cyan-500/30',
+    badgeLabel: 'Ranger',
+    hubSubtitle: 'Patrol & Verification Hub',
+    badgeClass: 'bg-teal-500/15 text-teal-800 dark:text-teal-200 border-teal-500/30',
   };
 }
 
@@ -147,8 +137,8 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
 
-  const userRole: UserRole = session?.role ?? 'VIEWER';
-  const effectiveViewMode: DashboardViewMode = userRole === 'VIEWER' ? 'field' : viewMode;
+  const userRole: UserRole = session?.role ?? 'PERSONNEL';
+  const effectiveViewMode: DashboardViewMode = viewMode;
   const visibleNavItems = useMemo(() => getNavItemsForRole(userRole), [userRole]);
   const roleMeta = useMemo(() => getRoleMeta(userRole), [userRole]);
 
@@ -226,7 +216,10 @@ export default function App() {
         evt === 'device_heartbeat' ||
         evt === 'device_offline' ||
         evt === 'capture_uploaded' ||
+        evt === 'capture_updated' ||
+        evt === 'capture_deleted' ||
         evt === 'capture_verified' ||
+        evt === 'alert_created' ||
         evt === 'alert_acknowledged' ||
         evt === 'thresholds_updated' ||
         evt === 'audit_updated'
@@ -267,9 +260,6 @@ export default function App() {
       setSession(nextSession);
       setSelectedCapture(null);
       setDrawerOpen(false);
-      if (nextSession.role === 'VIEWER') {
-        setViewMode('field');
-      }
       setActiveTab(nextSession.landingTab);
       void pullServerState();
       addToast(
@@ -295,25 +285,80 @@ export default function App() {
   }, []);
 
   const handleUploadedCapture = useCallback(
-    (capture: VisionCapture, updatedLogs?: AuditLogEntry[]) => {
+    (capture: VisionCapture, updatedLogs?: AuditLogEntry[], newAlert?: IncidentAlert) => {
       setCaptures((prev) => {
         const next = [capture, ...prev.filter((c) => c.id !== capture.id)];
         persistCaptures(next);
         return next;
       });
+      if (newAlert) {
+        setAlerts((prev) => {
+          const next = [newAlert, ...prev.filter((a) => a.id !== newAlert.id)];
+          persistAlerts(next);
+          return next;
+        });
+      }
+      if (Array.isArray(updatedLogs)) {
+        setAuditLogs(updatedLogs);
+        persistAuditLogs(updatedLogs);
+      }
+      const confPct = Math.round(capture.confidence * 100);
+      const isUnhealthy = capture.plant_condition === 'UNHEALTHY';
+      const statusText = formatHealthStatusLabel(capture.mangrove_status);
+      addToast(
+        isUnhealthy ? 'info' : 'success',
+        isUnhealthy
+          ? `AI Predicted: Unhealthy — ${statusText} (${confPct}%)`
+          : `AI Predicted: Healthy (${confPct}%)`,
+        isUnhealthy
+          ? 'Structured assessment & AI care tips generated (status: Unverified for ranger review).'
+          : 'Healthy Rhizophora indicators logged (status: Unverified for ranger review).'
+      );
+    },
+    [addToast]
+  );
+
+  const handleUpdateCapture = useCallback(
+    (capture: VisionCapture, updatedLogs?: AuditLogEntry[]) => {
+      setCaptures((prev) => {
+        const next = prev.map((c) => (c.id === capture.id ? capture : c));
+        persistCaptures(next);
+        return next;
+      });
+      setSelectedCapture((prev) => (prev && prev.id === capture.id ? capture : prev));
       if (Array.isArray(updatedLogs)) {
         setAuditLogs(updatedLogs);
         persistAuditLogs(updatedLogs);
       }
       addToast(
-        capture.plant_condition === 'UNHEALTHY' ? 'info' : 'success',
+        'success',
+        'Mangrove Photo Updated',
         capture.plant_condition === 'UNHEALTHY'
-          ? 'Unhealthy Rhizophora Analyzed'
-          : 'Healthy Rhizophora Published',
-        capture.plant_condition === 'UNHEALTHY'
-          ? 'AI care and recovery tips are ready to help restore this mangrove.'
-          : 'Your uploaded photo is now visible in the Viewer Sanctuary Gallery.'
+          ? 'Photo details updated and AI care tips refreshed.'
+          : 'Photo details and conservation baseline saved.'
       );
+    },
+    [addToast]
+  );
+
+  const handleDeleteCapture = useCallback(
+    (captureId: string, updatedLogs?: AuditLogEntry[]) => {
+      setCaptures((prev) => {
+        const next = prev.filter((c) => c.id !== captureId);
+        persistCaptures(next);
+        return next;
+      });
+      setAlerts((prev) => {
+        const next = prev.filter((a) => a.capture_id !== captureId);
+        persistAlerts(next);
+        return next;
+      });
+      setSelectedCapture((prev) => (prev && prev.id === captureId ? null : prev));
+      if (Array.isArray(updatedLogs)) {
+        setAuditLogs(updatedLogs);
+        persistAuditLogs(updatedLogs);
+      }
+      addToast('info', 'Mangrove Photo Removed', `Removed photo record ${captureId}.`);
     },
     [addToast]
   );
@@ -552,10 +597,6 @@ export default function App() {
 
   const handleAcknowledgeAlert = useCallback(
     (alertId: string) => {
-      if (userRole === 'VIEWER') {
-        addToast('warning', 'Read-Only Viewer Role', 'Sign in as Ranger or Admin to acknowledge alerts.');
-        return;
-      }
       setAlerts((prev) => {
         const next = prev.map((a) => (a.id === alertId ? { ...a, acknowledged: true } : a));
         persistAlerts(next);
@@ -564,15 +605,11 @@ export default function App() {
       void acknowledgeAlertOnServer(alertId);
       appendAudit('ACKNOWLEDGE_ALERT', alertId, 'Marked incident alert as checked by ranger.');
     },
-    [userRole, addToast, appendAudit]
+    [appendAudit]
   );
 
   const handleDispatchNotification = useCallback(
     async (alertId: string) => {
-      if (userRole === 'VIEWER') {
-        addToast('warning', 'Read-Only Viewer Role', 'Sign in as Ranger or Admin to notify LGU.');
-        return;
-      }
       const target = alerts.find((a) => a.id === alertId);
       if (!target) return;
       const record = await dispatchLguWebhookNotification(target, cloudConfig);
@@ -596,12 +633,11 @@ export default function App() {
         `${record.channel} delivered to ${record.recipient} in ${record.latency_ms} ms.`
       );
     },
-    [userRole, alerts, cloudConfig, addToast, appendAudit]
+    [alerts, cloudConfig, addToast, appendAudit]
   );
 
   const handleMarkNotificationAcknowledged = useCallback(
     (alertId: string, notificationId: string) => {
-      if (userRole === 'VIEWER') return;
       setAlerts((prev) => {
         const next = prev.map((a) =>
           a.id === alertId
@@ -623,15 +659,11 @@ export default function App() {
         `Confirmed LGU receipt for alert ${alertId}.`
       );
     },
-    [userRole, appendAudit]
+    [appendAudit]
   );
 
   const handleUpdateVerification = useCallback(
     (captureId: string, status: VerificationStatus, notes?: string) => {
-      if (userRole === 'VIEWER') {
-        addToast('warning', 'Read-Only Viewer Role', 'Sign in as Ranger or Admin to review sightings.');
-        return;
-      }
       setCaptures((prev) => {
         const next = prev.map((c) =>
           c.id === captureId
@@ -666,7 +698,7 @@ export default function App() {
       appendAudit('VERIFY_CAPTURE', captureId, `Set sighting status to ${status}.`);
       addToast('success', 'LGU Evaluation Recorded', `Capture marked as ${status}.`);
     },
-    [userRole, addToast, appendAudit]
+    [addToast, appendAudit]
   );
 
   const handleSyncSupabase = useCallback(async () => {
@@ -759,7 +791,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen flex coastal-canvas text-slate-900 dark:text-slate-100">
+    <div className="min-h-screen flex coastal-canvas text-slate-900 dark:text-slate-100 overflow-x-hidden">
       {/* Desktop Sidebar */}
       <aside className="hidden md:flex md:w-64 lg:w-72 md:flex-col md:fixed md:inset-y-0 border-r border-emerald-900/10 dark:border-teal-400/15 bg-white/90 dark:bg-[#081A20]/95 backdrop-blur-md z-30 no-print">
         <div className="flex items-center gap-3 px-6 py-5 border-b border-emerald-900/10 dark:border-teal-400/15">
@@ -812,7 +844,7 @@ export default function App() {
         </nav>
 
         <div className="p-4 border-t border-emerald-900/10 dark:border-teal-400/15 space-y-3">
-          {userRole !== 'VIEWER' && <PWAInstallButton />}
+          <PWAInstallButton />
           <div className="rounded-xl border border-emerald-900/10 dark:border-teal-400/15 bg-emerald-950/[0.03] dark:bg-[#0B2027] px-3 py-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-100 truncate">
@@ -852,7 +884,7 @@ export default function App() {
             <div className="md:hidden flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-lg bg-gradient-to-br from-emerald-600 to-teal-700 text-white shrink-0">
               <Sprout className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
             </div>
-            <span className="md:hidden font-display text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
+            <span className="hidden min-[420px]:inline md:hidden font-display text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
               RhizoGuard
             </span>
             <span className="hidden md:inline font-display text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
@@ -866,9 +898,7 @@ export default function App() {
               className={`inline-flex items-center gap-1.5 rounded-lg sm:rounded-xl border px-2 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-semibold whitespace-nowrap min-h-[34px] sm:min-h-[36px] ${roleMeta.badgeClass}`}
               title={`${roleMeta.badgeLabel}: ${session.displayName}`}
             >
-              {userRole === 'VIEWER' ? (
-                <Eye className="h-3.5 w-3.5 shrink-0" />
-              ) : userRole === 'PERSONNEL' ? (
+              {userRole === 'PERSONNEL' ? (
                 <Shield className="h-3.5 w-3.5 shrink-0" />
               ) : (
                 <Sliders className="h-3.5 w-3.5 shrink-0" />
@@ -876,41 +906,39 @@ export default function App() {
               <span>{roleMeta.badgeLabel}</span>
             </span>
 
-            {/* Field View vs Engineer View Segmented Toggle (Hidden for Viewer) */}
-            {userRole !== 'VIEWER' && (
-              <div
-                role="group"
-                aria-label="Dashboard detail view mode"
-                className="inline-flex items-center rounded-lg sm:rounded-xl border border-emerald-900/15 dark:border-teal-400/20 bg-emerald-950/[0.04] dark:bg-[#0B2027] p-0.5"
+            {/* Field View vs Engineer View Segmented Toggle */}
+            <div
+              role="group"
+              aria-label="Dashboard detail view mode"
+              className="inline-flex items-center rounded-lg sm:rounded-xl border border-emerald-900/15 dark:border-teal-400/20 bg-emerald-950/[0.04] dark:bg-[#0B2027] p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={effectiveViewMode === 'field'}
+                onClick={() => setViewMode('field')}
+                className={`rounded-md sm:rounded-lg px-1.5 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap min-h-[30px] sm:min-h-[32px] ${
+                  effectiveViewMode === 'field'
+                    ? 'bg-emerald-700 dark:bg-emerald-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
               >
-                <button
-                  type="button"
-                  aria-pressed={effectiveViewMode === 'field'}
-                  onClick={() => setViewMode('field')}
-                  className={`rounded-md sm:rounded-lg px-1.5 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap min-h-[30px] sm:min-h-[32px] ${
-                    effectiveViewMode === 'field'
-                      ? 'bg-emerald-700 dark:bg-emerald-600 text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  <span className="sm:hidden">Field</span>
-                  <span className="hidden sm:inline">Field View</span>
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={effectiveViewMode === 'engineer'}
-                  onClick={() => setViewMode('engineer')}
-                  className={`rounded-md sm:rounded-lg px-1.5 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap min-h-[30px] sm:min-h-[32px] ${
-                    effectiveViewMode === 'engineer'
-                      ? 'bg-slate-900 dark:bg-teal-500/25 text-white dark:text-teal-200 shadow-xs'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  <span className="sm:hidden">Eng</span>
-                  <span className="hidden sm:inline">Engineer View</span>
-                </button>
-              </div>
-            )}
+                <span className="sm:hidden">Field</span>
+                <span className="hidden sm:inline">Field View</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={effectiveViewMode === 'engineer'}
+                onClick={() => setViewMode('engineer')}
+                className={`rounded-md sm:rounded-lg px-1.5 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap min-h-[30px] sm:min-h-[32px] ${
+                  effectiveViewMode === 'engineer'
+                    ? 'bg-slate-900 dark:bg-teal-500/25 text-white dark:text-teal-200 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <span className="sm:hidden">Eng</span>
+                <span className="hidden sm:inline">Engineer View</span>
+              </button>
+            </div>
 
             <button
               type="button"
@@ -935,21 +963,19 @@ export default function App() {
               )}
             </button>
 
-            {/* Alerts Drawer Bell (Ranger & Admin only) */}
-            {userRole !== 'VIEWER' && (
-              <button
-                type="button"
-                onClick={() => setDrawerOpen(true)}
-                aria-label={`Open Alerts Drawer (${unacknowledgedCount} unacknowledged)`}
-                className="relative inline-flex items-center gap-1 sm:gap-1.5 rounded-lg sm:rounded-xl bg-emerald-800 dark:bg-emerald-600 px-2 sm:px-3 py-1.5 sm:py-2 text-xs font-semibold text-white hover:bg-emerald-700 dark:hover:bg-emerald-500 transition-colors whitespace-nowrap min-h-[34px] sm:min-h-[38px]"
-              >
-                <Bell className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
-                <span className="hidden sm:inline">Alerts</span>
-                <span className="font-mono text-[10px] sm:text-[11px] px-1 sm:px-1.5 py-0.5 rounded bg-white/15">
-                  {unacknowledgedCount}
-                </span>
-              </button>
-            )}
+            {/* Alerts Drawer Bell (hidden on <sm where bottom tab bar shows Alerts) */}
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              aria-label={`Open Alerts Drawer (${unacknowledgedCount} unacknowledged)`}
+              className="hidden sm:inline-flex relative items-center gap-1.5 rounded-xl bg-emerald-800 dark:bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 dark:hover:bg-emerald-500 transition-colors whitespace-nowrap min-h-[38px]"
+            >
+              <Bell className="h-4 w-4 shrink-0" />
+              <span>Alerts</span>
+              <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-white/15">
+                {unacknowledgedCount}
+              </span>
+            </button>
 
             {/* Sign Out / Switch Role */}
             <button
@@ -998,10 +1024,12 @@ export default function App() {
               onSelectCapture={setSelectedCapture}
               onUpdateVerification={handleUpdateVerification}
               onUploadCapture={handleUploadedCapture}
+              onUpdateCapture={handleUpdateCapture}
+              onDeleteCapture={handleDeleteCapture}
             />
           )}
 
-          {safeActiveTab === 'alerts' && userRole !== 'VIEWER' && (
+          {safeActiveTab === 'alerts' && (
             <AlertsLogView
               readings={readings}
               captures={captures}
@@ -1077,18 +1105,16 @@ export default function App() {
       </nav>
 
       {/* Overlays */}
-      {userRole !== 'VIEWER' && (
-        <AlertDrawer
-          open={drawerOpen}
-          onClose={() => setDrawerOpen(false)}
-          alerts={alerts}
-          userRole={userRole}
-          onAcknowledgeAlert={handleAcknowledgeAlert}
-          onDispatchNotification={(id) => void handleDispatchNotification(id)}
-          onInspectCapture={inspectCaptureById}
-          onNavigateToAlertsPage={() => setActiveTab('alerts')}
-        />
-      )}
+      <AlertDrawer
+        open={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        alerts={alerts}
+        userRole={userRole}
+        onAcknowledgeAlert={handleAcknowledgeAlert}
+        onDispatchNotification={(id) => void handleDispatchNotification(id)}
+        onInspectCapture={inspectCaptureById}
+        onNavigateToAlertsPage={() => setActiveTab('alerts')}
+      />
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       <OfflineIndicator />
     </div>

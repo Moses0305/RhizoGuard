@@ -1,7 +1,11 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { GoogleGenAI, Type } from '@google/genai';
 import type {
   ActiveTab,
   AiAnalysisResult,
+  AiAssessmentRecord,
   AiCapabilities,
   AiProviderStatus,
   AiProviderTarget,
@@ -10,9 +14,12 @@ import type {
   AuthSessionInfo,
   AuthStatusInfo,
   CalibrationConfig,
+  DetectionBox,
+  DetectionCategory,
   IncidentAlert,
   IngestionPayload,
   MangroveHealthStatus,
+  PixelColorMetrics,
   RawSensorValues,
   RegisteredAccountSummary,
   SensorReading,
@@ -35,6 +42,7 @@ import {
   shouldDebounceAlert,
   validateIngestionPayload,
 } from '../utils/telemetryLogic.ts';
+import { classifyMangroveFromPixels } from '../utils/imageFeatureExtractor.ts';
 import {
   createSeedAlerts,
   createSeedAuditLogs,
@@ -158,10 +166,13 @@ export function validateRolePermission(
     };
   }
   const normalized = roleHeader.trim().toUpperCase();
-  const role: UserRole =
-    normalized === 'ADMIN' || normalized === 'PERSONNEL' || normalized === 'VIEWER'
-      ? normalized
-      : 'VIEWER';
+  if (normalized !== 'ADMIN' && normalized !== 'PERSONNEL') {
+    return {
+      allowed: false,
+      role: defaultWhenUnset,
+    };
+  }
+  const role: UserRole = normalized;
   return {
     allowed: allowedRoles.includes(role),
     role,
@@ -236,7 +247,6 @@ export function getAuthStatus(
 ): AuthStatusInfo {
   const adminViaEnv = Boolean((env.RHIZOGUARD_ADMIN_PASSCODE ?? '').trim());
   const rangerViaEnv = Boolean((env.RHIZOGUARD_RANGER_PASSCODE ?? '').trim());
-  const viewerViaEnv = Boolean((env.RHIZOGUARD_VIEWER_PASSCODE ?? '').trim());
   const hasAdminAccount = store.auth.users.some((u) => u.role === 'ADMIN');
   const hasRangerAccount = store.auth.users.some((u) => u.role === 'PERSONNEL');
   return {
@@ -244,7 +254,6 @@ export function getAuthStatus(
     rangerConfigured: rangerViaEnv || Boolean(store.auth.rangerPasscodeHash) || hasRangerAccount,
     adminViaEnv,
     rangerViaEnv,
-    viewerViaEnv,
     hasAdminAccount,
     accountCount: store.auth.users.length,
   };
@@ -257,8 +266,7 @@ function getDefaultLandingTabForRole(role: UserRole): ActiveTab {
 
 function getDefaultDisplayNameForRole(role: UserRole): string {
   if (role === 'ADMIN') return 'System Administrator';
-  if (role === 'PERSONNEL') return 'Bantay Dagat / MENRO Ranger';
-  return 'Sanctuary Guest Viewer';
+  return 'Bantay Dagat / MENRO Ranger';
 }
 
 export function issueSessionToken(
@@ -336,7 +344,7 @@ export function verifySessionToken(
       exp?: number;
     };
     if (
-      (claims.role !== 'ADMIN' && claims.role !== 'PERSONNEL' && claims.role !== 'VIEWER') ||
+      (claims.role !== 'ADMIN' && claims.role !== 'PERSONNEL') ||
       typeof claims.exp !== 'number' ||
       Date.now() > claims.exp
     ) {
@@ -464,20 +472,14 @@ export function authenticateRoleLogin(
   }
   const b = rawBody as Record<string, unknown>;
   const rawRole = typeof b.role === 'string' ? b.role.trim().toUpperCase() : '';
-  if (rawRole !== 'ADMIN' && rawRole !== 'PERSONNEL' && rawRole !== 'VIEWER') {
-    return { ok: false, status: 400, error: 'Role must be ADMIN, PERSONNEL, or VIEWER.' };
+  if (rawRole !== 'ADMIN' && rawRole !== 'PERSONNEL') {
+    return { ok: false, status: 400, error: 'Role must be ADMIN or PERSONNEL (Ranger).' };
   }
   const role: UserRole = rawRole;
   const displayName =
     typeof b.displayName === 'string' && b.displayName.trim()
       ? b.displayName.trim().slice(0, 60)
       : getDefaultDisplayNameForRole(role);
-
-  if (role === 'VIEWER') {
-    const session = issueSessionToken('VIEWER', displayName, store.auth.sessionSecret);
-    appendAuditLog(store, 'VIEWER', 'AUTH_LOGIN', STATION_ID, `Direct Viewer entry (${displayName}).`);
-    return { ok: true, status: 200, session };
-  }
 
   const passcode = typeof b.passcode === 'string' ? b.passcode : '';
   const authStatus = getAuthStatus(store, env);
@@ -560,11 +562,11 @@ export function registerUserAccount(
   const password = typeof b.password === 'string' ? b.password : '';
   const inviteCode = typeof b.inviteCode === 'string' ? b.inviteCode.trim() : '';
   const rawRole = typeof b.role === 'string' ? b.role.trim().toUpperCase() : 'PERSONNEL';
-  if (rawRole === 'VIEWER') {
+  if (rawRole !== 'ADMIN' && rawRole !== 'PERSONNEL') {
     return {
       ok: false,
       status: 400,
-      error: 'Viewer accounts use the Viewer Log In tab directly (enter your name and viewer password).',
+      error: 'Accounts must be either Ranger (PERSONNEL) or Admin (ADMIN).',
     };
   }
   const role: UserRole = rawRole === 'ADMIN' ? 'ADMIN' : 'PERSONNEL';
@@ -672,47 +674,9 @@ export function authenticateAccountLogin(
     user.role,
     'AUTH_LOGIN',
     STATION_ID,
-    `${user.role === 'PERSONNEL' ? 'Ranger' : user.role === 'ADMIN' ? 'Admin' : 'User'} logged in: ${user.displayName} (${user.username}).`,
+    `${user.role === 'PERSONNEL' ? 'Ranger' : 'Admin'} logged in: ${user.displayName} (${user.username}).`,
     user.displayName,
     user.username
-  );
-  return { ok: true, status: 200, session };
-}
-
-export function authenticateViewerLogin(
-  store: ServerTelemetryStore,
-  rawBody: unknown,
-  env: Record<string, string | undefined>
-): { ok: boolean; status: number; error?: string; session?: AuthSessionInfo } {
-  if (!rawBody || typeof rawBody !== 'object') {
-    return { ok: false, status: 400, error: 'Viewer login payload must be JSON.' };
-  }
-  const b = rawBody as Record<string, unknown>;
-  const displayName = typeof b.displayName === 'string' ? b.displayName.trim() : '';
-  const password = typeof b.password === 'string' ? b.password.trim() : '';
-
-  if (displayName.length < 2 || displayName.length > 60) {
-    return { ok: false, status: 400, error: 'Please enter your name (at least 2 characters).' };
-  }
-  if (!password) {
-    return { ok: false, status: 400, error: 'Please enter the viewer password.' };
-  }
-
-  const expectedViewerPass = (env.RHIZOGUARD_VIEWER_PASSCODE ?? '').trim() || '12345';
-  const a = Buffer.from(password, 'utf8');
-  const bBuf = Buffer.from(expectedViewerPass, 'utf8');
-  if (a.length !== bBuf.length || !crypto.timingSafeEqual(a, bBuf)) {
-    return { ok: false, status: 401, error: 'Incorrect viewer password.' };
-  }
-
-  const session = issueSessionToken('VIEWER', displayName, store.auth.sessionSecret);
-  appendAuditLog(
-    store,
-    'VIEWER',
-    'AUTH_VIEWER_LOGIN',
-    STATION_ID,
-    `Viewer logged in: ${displayName}.`,
-    displayName
   );
   return { ok: true, status: 200, session };
 }
@@ -725,12 +689,7 @@ export function recordLogoutAudit(
   if (!verified.valid || !verified.role) {
     return { ok: true, logged: false };
   }
-  const roleLabel =
-    verified.role === 'ADMIN'
-      ? 'Admin'
-      : verified.role === 'PERSONNEL'
-        ? 'Ranger'
-        : 'Viewer';
+  const roleLabel = verified.role === 'ADMIN' ? 'Admin' : 'Ranger';
   const name = verified.displayName || getDefaultDisplayNameForRole(verified.role);
   const entry = appendAuditLog(
     store,
@@ -751,8 +710,8 @@ export function updateAccountRoleByAdmin(
 ): { ok: boolean; status: number; error?: string; account?: RegisteredAccountSummary } {
   const b = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
   const rawRole = typeof b.role === 'string' ? b.role.trim().toUpperCase() : '';
-  if (rawRole !== 'ADMIN' && rawRole !== 'PERSONNEL' && rawRole !== 'VIEWER') {
-    return { ok: false, status: 400, error: 'Role must be ADMIN, PERSONNEL, or VIEWER.' };
+  if (rawRole !== 'ADMIN' && rawRole !== 'PERSONNEL') {
+    return { ok: false, status: 400, error: 'Role must be ADMIN or PERSONNEL (Ranger).' };
   }
   const target = store.auth.users.find((u) => u.id === accountId);
   if (!target) {
@@ -780,13 +739,23 @@ export function updateAccountRoleByAdmin(
 }
 
 export function getAiCapabilities(env: Record<string, string | undefined>): AiCapabilities {
+  const geminiKey = (env.GEMINI_API_KEY ?? '').trim();
   const openaiKey = (env.OPENAI_API_KEY ?? '').trim();
   const anthropicKey = (env.ANTHROPIC_API_KEY ?? '').trim();
 
+  const geminiModel = 'gemini-4-hydrogen';
   const gptAstraModel = (env.GPT_ASTRA_MODEL ?? '').trim() || 'gpt-astra';
   const claudeOpusModel = (env.CLAUDE_OPUS_MODEL ?? '').trim() || 'claude-opus-5-5';
 
   const providers: AiProviderStatus[] = [
+    {
+      id: 'gemini-4-hydrogen',
+      label: 'Gemini 4 Hydrogen',
+      vendor: 'Google',
+      model: geminiModel,
+      configured: geminiKey.length > 0 && !geminiKey.startsWith('MY_'),
+      endpointPath: '/api/ai/analyze',
+    },
     {
       id: 'gpt-astra',
       label: 'GPT Astra',
@@ -823,8 +792,12 @@ export function getAiCapabilities(env: Record<string, string | undefined>): AiCa
 export function resolveEffectiveProvider(
   requested: AiProviderTarget | undefined,
   capabilities: AiCapabilities
-): 'gpt-astra' | 'claude-opus-5.5' {
-  if (requested === 'gpt-astra' || requested === 'claude-opus-5.5') {
+): 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5' {
+  if (
+    requested === 'gemini-4-hydrogen' ||
+    requested === 'gpt-astra' ||
+    requested === 'claude-opus-5.5'
+  ) {
     return requested;
   }
   const configured = capabilities.providers.find((p) => p.configured);
@@ -850,7 +823,10 @@ export function validateAnalyzeInput(rawBody: unknown): {
   const body = rawBody as Record<string, unknown>;
   const providerRaw = typeof body.provider === 'string' ? body.provider.trim() : 'auto';
   const provider: AiProviderTarget =
-    providerRaw === 'gpt-astra' || providerRaw === 'claude-opus-5.5' || providerRaw === 'auto'
+    providerRaw === 'gemini-4-hydrogen' ||
+    providerRaw === 'gpt-astra' ||
+    providerRaw === 'claude-opus-5.5' ||
+    providerRaw === 'auto'
       ? providerRaw
       : 'auto';
 
@@ -1054,7 +1030,7 @@ export function parseStructuredAiJson(rawText: string): Partial<{
 export function buildDeterministicSynthesis(
   store: ServerTelemetryStore,
   input: NormalizedAnalyzeInput,
-  provider: 'gpt-astra' | 'claude-opus-5.5',
+  provider: 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5',
   model: string,
   integrationStatus: AiAnalysisResult['integration_status'],
   statusNote?: string
@@ -1157,7 +1133,12 @@ export async function dispatchProviderInference(
   const model = input.modelOverride || providerMeta.model;
 
   if (!providerMeta.configured) {
-    const envKeyName = provider === 'gpt-astra' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY';
+    const envKeyName =
+      provider === 'gemini-4-hydrogen'
+        ? 'GEMINI_API_KEY'
+        : provider === 'gpt-astra'
+          ? 'OPENAI_API_KEY'
+          : 'ANTHROPIC_API_KEY';
     return buildDeterministicSynthesis(
       store,
       input,
@@ -1172,6 +1153,40 @@ export async function dispatchProviderInference(
   const startedAt = Date.now();
 
   try {
+    if (provider === 'gemini-4-hydrogen') {
+      const ai = new GoogleGenAI({
+        apiKey: env.GEMINI_API_KEY,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+      const response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+        },
+      });
+      const latencyMs = Math.max(1, Date.now() - startedAt);
+      const rawText = response.text ?? '';
+      const parsed = parseStructuredAiJson(rawText);
+      const fallback = buildDeterministicSynthesis(store, input, provider, model, 'connected');
+      return {
+        ...fallback,
+        mode: 'live_ai',
+        latency_ms: latencyMs,
+        integration_status: 'connected',
+        summary: parsed?.summary || rawText.slice(0, 280) || fallback.summary,
+        visual_indicator_summary:
+          parsed?.visual_indicator_summary || fallback.visual_indicator_summary,
+        hydrology_correlation: parsed?.hydrology_correlation || fallback.hydrology_correlation,
+        urgency_level: parsed?.urgency_level || fallback.urgency_level,
+        recommended_actions:
+          parsed?.recommended_actions && parsed.recommended_actions.length > 0
+            ? parsed.recommended_actions
+            : fallback.recommended_actions,
+        lgu_dispatch_note: parsed?.lgu_dispatch_note || fallback.lgu_dispatch_note,
+      };
+    }
+
     if (provider === 'gpt-astra') {
       const baseUrl = validateExternalBaseUrl(env.OPENAI_BASE_URL, 'https://api.openai.com/v1');
       const res = await fetch(`${baseUrl}/chat/completions`, {
@@ -1442,7 +1457,7 @@ export function buildOpenApiSpec(serverOrigin: string) {
                   properties: {
                     provider: {
                       type: 'string',
-                      enum: ['auto', 'gpt-astra', 'claude-opus-5.5'],
+                      enum: ['auto', 'gemini-4-hydrogen', 'gpt-astra', 'claude-opus-5.5'],
                     },
                     captureId: { type: 'string' },
                     alertId: { type: 'string' },
@@ -2479,6 +2494,716 @@ function buildRehabilitationCareTips(
   return tips;
 }
 
+function resolveImageBase64ForVision(imageUrl: string): {
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  base64Data: string;
+  dataUrl: string;
+} | null {
+  const trimmed = imageUrl.trim();
+  const dataMatch = trimmed.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/i);
+  if (dataMatch) {
+    const rawMime = dataMatch[1].toLowerCase();
+    const mimeType =
+      rawMime === 'image/png'
+        ? 'image/png'
+        : rawMime === 'image/webp'
+          ? 'image/webp'
+          : 'image/jpeg';
+    const base64Data = dataMatch[2];
+    return {
+      mimeType,
+      base64Data,
+      dataUrl: `data:${mimeType};base64,${base64Data}`,
+    };
+  }
+  if (ALLOWED_ASSET_IMAGES.has(trimmed)) {
+    try {
+      const diskPath = path.resolve(process.cwd(), trimmed.slice(1));
+      const buf = fs.readFileSync(diskPath);
+      const base64Data = buf.toString('base64');
+      return {
+        mimeType: 'image/jpeg',
+        base64Data,
+        dataUrl: `data:image/jpeg;base64,${base64Data}`,
+      };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function normalizePixelMetrics(raw: unknown): PixelColorMetrics | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const greenRatio = Number(r.greenRatio);
+  const yellowBrownRatio = Number(r.yellowBrownRatio);
+  const darkShadowRatio = Number(r.darkShadowRatio);
+  const meanBrightness = Number(r.meanBrightness);
+  if (
+    !Number.isFinite(greenRatio) ||
+    !Number.isFinite(yellowBrownRatio) ||
+    !Number.isFinite(darkShadowRatio) ||
+    !Number.isFinite(meanBrightness)
+  ) {
+    return null;
+  }
+  return {
+    greenRatio: Math.max(0, Math.min(1, greenRatio)),
+    yellowBrownRatio: Math.max(0, Math.min(1, yellowBrownRatio)),
+    darkShadowRatio: Math.max(0, Math.min(1, darkShadowRatio)),
+    meanBrightness: Math.max(0, Math.min(1, meanBrightness)),
+  };
+}
+
+function sanitizeDetectionCategory(raw: unknown, fallbackStatus: MangroveHealthStatus): DetectionCategory {
+  const val = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (
+    val === 'HUMAN_PRESENCE' ||
+    val === 'BRANCH_DAMAGE' ||
+    val === 'TRUNK_ROOT_DAMAGE' ||
+    val === 'LEAF_DISCOLORATION' ||
+    val === 'LEAF_LOSS' ||
+    val === 'CANOPY_CHANGE' ||
+    val === 'HEALTHY_CANOPY'
+  ) {
+    return val;
+  }
+  if (fallbackStatus === 'HUMAN_PRESENCE') return 'HUMAN_PRESENCE';
+  if (fallbackStatus === 'PHYSICAL_DAMAGE') return 'TRUNK_ROOT_DAMAGE';
+  if (fallbackStatus === 'LEAF_DISCOLORATION') return 'LEAF_DISCOLORATION';
+  if (fallbackStatus === 'LEAF_LOSS') return 'LEAF_LOSS';
+  if (fallbackStatus === 'CANOPY_CHANGE') return 'CANOPY_CHANGE';
+  return 'HEALTHY_CANOPY';
+}
+
+function normalizeVisionPredictionJson(
+  rawText: string,
+  modelVersion: string,
+  provider: 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5',
+  latencyMs: number,
+  snapshot: RawSensorValues,
+  thresholds: AlertThresholds,
+  captureId: string
+): {
+  predictedCondition: 'HEALTHY' | 'UNHEALTHY';
+  mangroveStatus: MangroveHealthStatus;
+  confidence: number;
+  discolorationScore: number;
+  leafCount: number;
+  canopyCoveragePct: number;
+  humanDetected: boolean;
+  physicalDamageDetected: boolean;
+  detections: DetectionBox[];
+  assessment: AiAssessmentRecord;
+  aiAnalysis: AiAnalysisResult;
+} | null {
+  const trimmed = rawText.trim();
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(candidate) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  const rawCond = typeof parsed.predicted_condition === 'string'
+    ? parsed.predicted_condition.trim().toUpperCase()
+    : '';
+  const rawStatus = typeof parsed.mangrove_status === 'string'
+    ? parsed.mangrove_status.trim().toUpperCase()
+    : '';
+
+  const validStatuses: MangroveHealthStatus[] = [
+    'HEALTHY',
+    'LEAF_DISCOLORATION',
+    'LEAF_LOSS',
+    'CANOPY_CHANGE',
+    'HUMAN_PRESENCE',
+    'PHYSICAL_DAMAGE',
+  ];
+
+  let mangroveStatus: MangroveHealthStatus = validStatuses.includes(rawStatus as MangroveHealthStatus)
+    ? (rawStatus as MangroveHealthStatus)
+    : rawCond === 'UNHEALTHY'
+      ? 'LEAF_DISCOLORATION'
+      : 'HEALTHY';
+
+  const predictedCondition: 'HEALTHY' | 'UNHEALTHY' =
+    rawCond === 'UNHEALTHY' || (mangroveStatus !== 'HEALTHY' && rawCond !== 'HEALTHY')
+      ? 'UNHEALTHY'
+      : 'HEALTHY';
+
+  if (predictedCondition === 'HEALTHY') {
+    mangroveStatus = 'HEALTHY';
+  }
+
+  const clamp01 = (v: unknown, def: number) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return def;
+    return Number(Math.max(0, Math.min(1, n)).toFixed(2));
+  };
+
+  const confidence = clamp01(parsed.confidence, 0.89);
+  const discolorationScore = clamp01(
+    parsed.discoloration_score,
+    predictedCondition === 'HEALTHY' ? 0.08 : 0.56
+  );
+  const leafCount = Math.max(
+    0,
+    Math.min(1000, Math.round(Number(parsed.leaf_count ?? (predictedCondition === 'HEALTHY' ? 160 : 82)) || 82))
+  );
+  const canopyCoveragePct = Math.max(
+    0,
+    Math.min(100, Math.round(Number(parsed.canopy_coverage_pct ?? (predictedCondition === 'HEALTHY' ? 88 : 54)) || 54))
+  );
+  const humanDetected = Boolean(parsed.human_detected) || mangroveStatus === 'HUMAN_PRESENCE';
+  const physicalDamageDetected =
+    Boolean(parsed.physical_damage_detected) || mangroveStatus === 'PHYSICAL_DAMAGE';
+
+  const rawDets = Array.isArray(parsed.detections) ? parsed.detections : [];
+  const detections: DetectionBox[] = rawDets
+    .slice(0, 6)
+    .map((d): DetectionBox | null => {
+      if (!d || typeof d !== 'object') return null;
+      const row = d as Record<string, unknown>;
+      const category = sanitizeDetectionCategory(row.category, mangroveStatus);
+      const label =
+        typeof row.label === 'string' && row.label.trim()
+          ? row.label.trim().slice(0, 48)
+          : category.toLowerCase();
+      const bboxRaw = Array.isArray(row.bbox) ? row.bbox : [75, 60, 565, 420];
+      const bbox: [number, number, number, number] = [
+        Math.max(0, Math.min(640, Math.round(Number(bboxRaw[0] ?? 75) || 75))),
+        Math.max(0, Math.min(480, Math.round(Number(bboxRaw[1] ?? 60) || 60))),
+        Math.max(0, Math.min(640, Math.round(Number(bboxRaw[2] ?? 565) || 565))),
+        Math.max(0, Math.min(480, Math.round(Number(bboxRaw[3] ?? 420) || 420))),
+      ];
+      return {
+        label,
+        category,
+        confidence: clamp01(row.confidence, confidence),
+        bbox,
+      };
+    })
+    .filter((d): d is DetectionBox => d !== null);
+
+  if (detections.length === 0) {
+    detections.push({
+      label: predictedCondition === 'HEALTHY' ? 'healthy_rhizophora_canopy' : mangroveStatus.toLowerCase(),
+      category: sanitizeDetectionCategory(undefined, mangroveStatus),
+      confidence,
+      bbox: [75, 60, 565, 420],
+    });
+  }
+
+  const visualIndicators = Array.isArray(parsed.visual_indicators)
+    ? parsed.visual_indicators
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .slice(0, 5)
+    : [
+        `${formatHealthStatusLabel(mangroveStatus)} visual indicator (${Math.round(confidence * 100)}% model confidence)`,
+      ];
+
+  const summary =
+    typeof parsed.summary === 'string' && parsed.summary.trim()
+      ? parsed.summary.trim()
+      : `AI visual inspection predicts ${predictedCondition} (${formatHealthStatusLabel(mangroveStatus)}, ${Math.round(confidence * 100)}% confidence).`;
+
+  const recommendedActions = Array.isArray(parsed.recommended_actions)
+    ? parsed.recommended_actions
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .slice(0, 5)
+    : predictedCondition === 'UNHEALTHY'
+      ? buildRehabilitationCareTips(
+          mangroveStatus,
+          '',
+          snapshot.ph,
+          snapshot.salinity_ppt,
+          snapshot.water_temp_c,
+          snapshot.water_level_cm
+        )
+      : [
+          'Continue scheduled photo and ESP32 water telemetry monitoring for this Rhizophora plot.',
+          'Keep prop roots clear of floating plastics and tidal debris during routine patrols.',
+        ];
+
+  const urgencyLevel: AiAnalysisResult['urgency_level'] =
+    parsed.urgency_level === 'urgent' ||
+    parsed.urgency_level === 'attention' ||
+    parsed.urgency_level === 'normal'
+      ? parsed.urgency_level
+      : physicalDamageDetected
+        ? 'urgent'
+        : predictedCondition === 'UNHEALTHY'
+          ? 'attention'
+          : 'normal';
+
+  const hydrologyCorrelation =
+    typeof parsed.hydrology_correlation === 'string' && parsed.hydrology_correlation.trim()
+      ? parsed.hydrology_correlation.trim()
+      : `Water reading at inspection: pH ${snapshot.ph.toFixed(2)} (safe ${thresholds.ph.min}–${thresholds.ph.max}), salinity ${snapshot.salinity_ppt.toFixed(1)} ppt (${thresholds.salinity_ppt.min}–${thresholds.salinity_ppt.max} ppt), ${snapshot.water_temp_c.toFixed(1)} °C, tide ${snapshot.water_level_cm.toFixed(1)} cm.`;
+
+  const assessment: AiAssessmentRecord = {
+    capture_id: captureId,
+    model_version: modelVersion,
+    predicted_condition: predictedCondition,
+    mangrove_status: mangroveStatus,
+    discoloration_score: discolorationScore,
+    leaf_count: leafCount,
+    canopy_coverage: canopyCoveragePct,
+    confidence,
+    visual_indicators: visualIndicators,
+    raw_output: parsed,
+  };
+
+  const aiAnalysis: AiAnalysisResult = {
+    ok: true,
+    mode: 'live_ai',
+    provider,
+    model: modelVersion,
+    latency_ms: latencyMs,
+    integration_status: 'connected',
+    summary,
+    visual_indicator_summary: visualIndicators.join(' · '),
+    hydrology_correlation: hydrologyCorrelation,
+    urgency_level: urgencyLevel,
+    recommended_actions: recommendedActions,
+    lgu_dispatch_note:
+      typeof parsed.lgu_dispatch_note === 'string' && parsed.lgu_dispatch_note.trim()
+        ? parsed.lgu_dispatch_note.trim()
+        : `[RhizoGuard ${STATION_ID}] ${predictedCondition}: ${formatHealthStatusLabel(mangroveStatus)} (${Math.round(confidence * 100)}%)`,
+    generated_at: new Date().toISOString(),
+  };
+
+  return {
+    predictedCondition,
+    mangroveStatus,
+    confidence,
+    discolorationScore,
+    leafCount,
+    canopyCoveragePct,
+    humanDetected,
+    physicalDamageDetected,
+    detections,
+    assessment,
+    aiAnalysis,
+  };
+}
+
+export interface PhotoPredictionResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+  imageUrl?: string;
+  predictedCondition?: 'HEALTHY' | 'UNHEALTHY';
+  mangroveStatus?: MangroveHealthStatus;
+  confidence?: number;
+  modelVersion?: string;
+  discolorationScore?: number;
+  leafCount?: number;
+  canopyCoveragePct?: number;
+  humanDetected?: boolean;
+  physicalDamageDetected?: boolean;
+  detections?: DetectionBox[];
+  assessment?: AiAssessmentRecord;
+  aiAnalysis?: AiAnalysisResult;
+}
+
+export async function predictMangrovePhotoWithAi(
+  store: ServerTelemetryStore,
+  rawBody: unknown,
+  env: Record<string, string | undefined>,
+  captureIdHint = `pred-${Date.now()}`
+): Promise<PhotoPredictionResult> {
+  if (!rawBody || typeof rawBody !== 'object') {
+    return { ok: false, status: 400, error: 'Photo prediction payload must be JSON.' };
+  }
+  const b = rawBody as Record<string, unknown>;
+  const imgCheck = sanitizeUploadedImageSource(b.imageDataUrl ?? b.image_url);
+  if (!imgCheck.valid || !imgCheck.imageUrl) {
+    return { ok: false, status: 400, error: imgCheck.error };
+  }
+
+  const notes = typeof b.notes === 'string' ? b.notes.trim().slice(0, 400) : '';
+  const requestedProvider: AiProviderTarget =
+    b.provider === 'gemini-4-hydrogen' ||
+    b.provider === 'gpt-astra' ||
+    b.provider === 'claude-opus-5.5'
+      ? b.provider
+      : 'auto';
+
+  const latestReading = store.readings[store.readings.length - 1];
+  const snapshot: RawSensorValues = latestReading
+    ? { ...latestReading.calibrated }
+    : {
+        ph: 7.4,
+        ec_ms_cm: 36.2,
+        salinity_ppt: 22.8,
+        water_temp_c: 28.0,
+        water_level_cm: 68.0,
+      };
+
+  const capabilities = getAiCapabilities(env);
+  const provider = resolveEffectiveProvider(requestedProvider, capabilities);
+  const providerMeta = capabilities.providers.find((p) => p.id === provider)!;
+  const imageBinary = resolveImageBase64ForVision(imgCheck.imageUrl);
+  const pixelMetrics = normalizePixelMetrics(b.pixelMetrics);
+
+  const visionPrompt = [
+    'You are an estuarine mangrove computer-vision conservation assistant assessing a Rhizophora apiculata photo from Tawsan Mangrove Forest Ecopark.',
+    'STRICT RULES:',
+    '- Predict whether the uploaded mangrove plant image shows HEALTHY or UNHEALTHY indicators.',
+    '- NEVER claim a biological or disease "diagnosis"; strictly describe "visible indicators" with confidence scores.',
+    '- Human presence is strictly an observation event (HUMAN_PRESENCE), never facial recognition or an automatic threat.',
+    '- Follow the exact JSON structure below:',
+    '{',
+    '  "predicted_condition": "HEALTHY" | "UNHEALTHY",',
+    '  "mangrove_status": "HEALTHY" | "LEAF_DISCOLORATION" | "LEAF_LOSS" | "CANOPY_CHANGE" | "HUMAN_PRESENCE" | "PHYSICAL_DAMAGE",',
+    '  "discoloration_score": number between 0.0 and 1.0,',
+    '  "leaf_count": estimated visible leaf count integer,',
+    '  "canopy_coverage_pct": integer 0 to 100,',
+    '  "confidence": number between 0.0 and 1.0,',
+    '  "human_detected": boolean,',
+    '  "physical_damage_detected": boolean,',
+    '  "detections": [{ "category": "HEALTHY_CANOPY" | "LEAF_DISCOLORATION" | "LEAF_LOSS" | "CANOPY_CHANGE" | "HUMAN_PRESENCE" | "BRANCH_DAMAGE" | "TRUNK_ROOT_DAMAGE", "label": string, "confidence": number, "bbox": [x1, y1, x2, y2] in 640x480 space }],',
+    '  "visual_indicators": ["short indicator observation 1", "observation 2"],',
+    '  "summary": "1-2 clear sentences describing the prediction and visible indicators",',
+    '  "hydrology_correlation": "brief correlation with the live ESP32 water telemetry below",',
+    '  "urgency_level": "normal" | "attention" | "urgent",',
+    '  "recommended_actions": ["practical conservation/rehabilitation step 1", "step 2", "step 3"],',
+    '  "lgu_dispatch_note": "short radio/SMS summary"',
+    '}',
+    notes ? `Ranger field observation note: "${notes}"` : '',
+    `Live ESP32 water telemetry snapshot: ${JSON.stringify(snapshot)} | Thresholds: ${JSON.stringify(store.thresholds)}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  let transientCapacityNote: string | null = null;
+  if (providerMeta.configured && imageBinary) {
+    const startedAt = Date.now();
+    try {
+      let rawModelText = '';
+
+      if (provider === 'gemini-4-hydrogen') {
+        const ai = new GoogleGenAI({
+          apiKey: env.GEMINI_API_KEY,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const response = await ai.models.generateContent({
+          model: providerMeta.model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: imageBinary.mimeType,
+                  data: imageBinary.base64Data,
+                },
+              },
+              { text: visionPrompt },
+            ],
+          },
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                predicted_condition: { type: Type.STRING },
+                mangrove_status: { type: Type.STRING },
+                discoloration_score: { type: Type.NUMBER },
+                leaf_count: { type: Type.INTEGER },
+                canopy_coverage_pct: { type: Type.INTEGER },
+                confidence: { type: Type.NUMBER },
+                human_detected: { type: Type.BOOLEAN },
+                physical_damage_detected: { type: Type.BOOLEAN },
+                visual_indicators: { type: Type.ARRAY, items: { type: Type.STRING } },
+                summary: { type: Type.STRING },
+                hydrology_correlation: { type: Type.STRING },
+                urgency_level: { type: Type.STRING },
+                recommended_actions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                lgu_dispatch_note: { type: Type.STRING },
+              },
+              required: [
+                'predicted_condition',
+                'mangrove_status',
+                'discoloration_score',
+                'leaf_count',
+                'canopy_coverage_pct',
+                'confidence',
+                'summary',
+              ],
+            },
+          },
+        });
+        rawModelText = response.text ?? '';
+      } else if (provider === 'gpt-astra') {
+        const baseUrl = validateExternalBaseUrl(env.OPENAI_BASE_URL, 'https://api.openai.com/v1');
+        const res = await fetch(`${baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${env.OPENAI_API_KEY}`,
+          },
+          body: JSON.stringify({
+            model: providerMeta.model,
+            temperature: 0.15,
+            response_format: { type: 'json_object' },
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You classify Rhizophora apiculata mangrove photos for visible health indicators. Return strictly valid JSON.',
+              },
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: visionPrompt },
+                  { type: 'image_url', image_url: { url: imageBinary.dataUrl } },
+                ],
+              },
+            ],
+          }),
+        });
+        if (!res.ok) {
+          if (requestedProvider === 'auto' && (res.status === 429 || res.status === 503)) {
+            transientCapacityNote = `${providerMeta.label} temporarily busy (HTTP ${res.status}) — classified via on-device RGB edge indicator analyzer.`;
+          } else {
+            return {
+              ok: false,
+              status: 502,
+              error: `GPT Astra vision API returned HTTP ${res.status}. Check your OPENAI_API_KEY configuration.`,
+            };
+          }
+        } else {
+          const json = (await res.json()) as {
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+          rawModelText = json.choices?.[0]?.message?.content ?? '';
+        }
+      } else {
+        const baseUrl = validateExternalBaseUrl(
+          env.ANTHROPIC_BASE_URL,
+          'https://api.anthropic.com/v1'
+        );
+        const res = await fetch(`${baseUrl}/messages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': env.ANTHROPIC_API_KEY ?? '',
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify({
+            model: providerMeta.model,
+            max_tokens: 900,
+            temperature: 0.15,
+            system:
+              'You classify Rhizophora apiculata mangrove photos for visible health indicators. Return strictly valid JSON.',
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'image',
+                    source: {
+                      type: 'base64',
+                      media_type: imageBinary.mimeType,
+                      data: imageBinary.base64Data,
+                    },
+                  },
+                  { type: 'text', text: visionPrompt },
+                ],
+              },
+            ],
+          }),
+        });
+        if (!res.ok) {
+          if (requestedProvider === 'auto' && (res.status === 429 || res.status === 503)) {
+            transientCapacityNote = `${providerMeta.label} temporarily busy (HTTP ${res.status}) — classified via on-device RGB edge indicator analyzer.`;
+          } else {
+            return {
+              ok: false,
+              status: 502,
+              error: `Claude Opus 5.5 vision API returned HTTP ${res.status}. Check your ANTHROPIC_API_KEY configuration.`,
+            };
+          }
+        } else {
+          const json = (await res.json()) as {
+            content?: Array<{ type?: string; text?: string }>;
+          };
+          rawModelText =
+            json.content?.find((c) => c.type === 'text' && typeof c.text === 'string')?.text ?? '';
+        }
+      }
+
+      if (!transientCapacityNote) {
+        const latencyMs = Math.max(1, Date.now() - startedAt);
+        const normalized = normalizeVisionPredictionJson(
+          rawModelText,
+          providerMeta.model,
+          provider,
+          latencyMs,
+          snapshot,
+          store.thresholds,
+          captureIdHint
+        );
+
+        if (!normalized) {
+          return {
+            ok: false,
+            status: 502,
+            error: `${providerMeta.label} returned an unreadable response format. Please retry photo analysis.`,
+          };
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          imageUrl: imgCheck.imageUrl,
+          predictedCondition: normalized.predictedCondition,
+          mangroveStatus: normalized.mangroveStatus,
+          confidence: normalized.confidence,
+          modelVersion: providerMeta.model,
+          discolorationScore: normalized.discolorationScore,
+          leafCount: normalized.leafCount,
+          canopyCoveragePct: normalized.canopyCoveragePct,
+          humanDetected: normalized.humanDetected,
+          physicalDamageDetected: normalized.physicalDamageDetected,
+          detections: normalized.detections,
+          assessment: normalized.assessment,
+          aiAnalysis: normalized.aiAnalysis,
+        };
+      }
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Unable to reach AI vision service.';
+      let cleanMsg = rawMsg;
+      if (rawMsg.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(rawMsg) as { error?: { code?: number; message?: string } };
+          if (parsed?.error?.message) {
+            cleanMsg = parsed.error.code
+              ? `HTTP ${parsed.error.code}: ${parsed.error.message}`
+              : parsed.error.message;
+          }
+        } catch {
+          cleanMsg = rawMsg;
+        }
+      }
+      const isTransientCapacity = /\b(503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand)\b/i.test(rawMsg);
+      if (requestedProvider === 'auto' && isTransientCapacity) {
+        transientCapacityNote = `${providerMeta.label} temporarily busy (${cleanMsg.slice(0, 120)}) — classified via on-device RGB edge indicator analyzer.`;
+      } else {
+        return {
+          ok: false,
+          status: 502,
+          error: `${providerMeta.label} error: ${cleanMsg}`,
+        };
+      }
+    }
+  }
+
+  // Fallback when no cloud AI key is configured: run real pixel-color & canopy indicator classifier
+  const edge = classifyMangroveFromPixels(pixelMetrics, {
+    imageUrl: imgCheck.imageUrl,
+    notes,
+  });
+  const modelVersion = 'rhizoguard-edge-rgb-v1';
+  const envKeyName =
+    provider === 'gemini-4-hydrogen'
+      ? 'GEMINI_API_KEY'
+      : provider === 'gpt-astra'
+        ? 'OPENAI_API_KEY'
+        : 'ANTHROPIC_API_KEY';
+
+  const detections: DetectionBox[] = [
+    {
+      label: edge.detection_category.toLowerCase(),
+      category: edge.detection_category,
+      confidence: edge.confidence,
+      bbox: [75, 60, 565, 420],
+    },
+  ];
+
+  const assessment: AiAssessmentRecord = {
+    capture_id: captureIdHint,
+    model_version: modelVersion,
+    predicted_condition: edge.predicted_condition,
+    mangrove_status: edge.mangrove_status,
+    discoloration_score: edge.discoloration_score,
+    leaf_count: edge.leaf_count,
+    canopy_coverage: edge.canopy_coverage_pct,
+    confidence: edge.confidence,
+    visual_indicators: edge.visual_indicators,
+    raw_output: {
+      classifier: modelVersion,
+      pixel_metrics: pixelMetrics ?? null,
+      predicted_condition: edge.predicted_condition,
+      mangrove_status: edge.mangrove_status,
+      discoloration_score: edge.discoloration_score,
+      leaf_count: edge.leaf_count,
+      canopy_coverage_pct: edge.canopy_coverage_pct,
+      confidence: edge.confidence,
+    },
+  };
+
+  const recommendedActions =
+    edge.predicted_condition === 'UNHEALTHY'
+      ? buildRehabilitationCareTips(
+          edge.mangrove_status,
+          notes,
+          snapshot.ph,
+          snapshot.salinity_ppt,
+          snapshot.water_temp_c,
+          snapshot.water_level_cm
+        )
+      : [
+          'Maintain routine monitoring and keep prop roots free of entangled debris.',
+          'Continue periodic water quality checks (pH and salinity) along this plot.',
+        ];
+
+  const aiAnalysis: AiAnalysisResult = {
+    ok: true,
+    mode: 'preview_synthesis',
+    provider,
+    model: modelVersion,
+    latency_ms: 18,
+    integration_status: transientCapacityNote ? 'upstream_error' : 'server_key_required',
+    status_note:
+      transientCapacityNote ??
+      `Edge visual-indicator classifier (${modelVersion}) ran automatically. Add ${envKeyName} in Secrets for cloud multimodal ${providerMeta.label} vision inference.`,
+    summary: edge.summary,
+    visual_indicator_summary: edge.visual_indicators.join(' · '),
+    hydrology_correlation: `Live water telemetry: pH ${snapshot.ph.toFixed(2)}, salinity ${snapshot.salinity_ppt.toFixed(1)} ppt, temp ${snapshot.water_temp_c.toFixed(1)} °C, tide ${snapshot.water_level_cm.toFixed(1)} cm.`,
+    urgency_level: edge.physical_damage_detected
+      ? 'urgent'
+      : edge.predicted_condition === 'UNHEALTHY'
+        ? 'attention'
+        : 'normal',
+    recommended_actions: recommendedActions,
+    lgu_dispatch_note: `[RhizoGuard ${STATION_ID}] ${edge.predicted_condition}: ${formatHealthStatusLabel(edge.mangrove_status)} (${Math.round(edge.confidence * 100)}%)`,
+    generated_at: new Date().toISOString(),
+  };
+
+  return {
+    ok: true,
+    status: 200,
+    imageUrl: imgCheck.imageUrl,
+    predictedCondition: edge.predicted_condition,
+    mangroveStatus: edge.mangrove_status,
+    confidence: edge.confidence,
+    modelVersion,
+    discolorationScore: edge.discoloration_score,
+    leafCount: edge.leaf_count,
+    canopyCoveragePct: edge.canopy_coverage_pct,
+    humanDetected: edge.human_detected,
+    physicalDamageDetected: edge.physical_damage_detected,
+    detections,
+    assessment,
+    aiAnalysis,
+  };
+}
+
 export async function registerUploadedPlantCapture(
   store: ServerTelemetryStore,
   rawBody: unknown,
@@ -2491,6 +3216,8 @@ export async function registerUploadedPlantCapture(
   error?: string;
   capture?: VisionCapture;
   aiAnalysis?: AiAnalysisResult;
+  aiAssessment?: AiAssessmentRecord;
+  newAlert?: IncidentAlert;
 }> {
   if (!rawBody || typeof rawBody !== 'object') {
     return { ok: false, status: 400, error: 'Upload payload must be JSON.' };
@@ -2501,18 +3228,13 @@ export async function registerUploadedPlantCapture(
     return { ok: false, status: 400, error: imgCheck.error };
   }
 
-  const plantCondition = b.plantCondition === 'UNHEALTHY' ? 'UNHEALTHY' : 'HEALTHY';
-  const rawStatus = typeof b.mangroveStatus === 'string' ? b.mangroveStatus.trim().toUpperCase() : '';
-  const mangroveStatus: MangroveHealthStatus =
-    plantCondition === 'HEALTHY'
-      ? 'HEALTHY'
-      : rawStatus === 'LEAF_LOSS' || rawStatus === 'PHYSICAL_DAMAGE' || rawStatus === 'CANOPY_CHANGE'
-        ? (rawStatus as MangroveHealthStatus)
-        : 'LEAF_DISCOLORATION';
-
   const notes = typeof b.notes === 'string' ? b.notes.trim().slice(0, 400) : '';
   const provider: AiProviderTarget =
-    b.provider === 'claude-opus-5.5' || b.provider === 'gpt-astra' ? b.provider : 'auto';
+    b.provider === 'gemini-4-hydrogen' ||
+    b.provider === 'claude-opus-5.5' ||
+    b.provider === 'gpt-astra'
+      ? b.provider
+      : 'auto';
 
   const latestReading = store.readings[store.readings.length - 1];
   const snapshot: RawSensorValues = latestReading
@@ -2527,48 +3249,315 @@ export async function registerUploadedPlantCapture(
 
   const nowIso = new Date().toISOString();
   const captureId = `upl-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-  const isPhysicalDamage = mangroveStatus === 'PHYSICAL_DAMAGE';
+
+  // Explicit override only if caller explicitly passes HEALTHY/UNHEALTHY; otherwise AUTO AI prediction runs
+  const hasExplicitOverride = b.plantCondition === 'HEALTHY' || b.plantCondition === 'UNHEALTHY';
+
+  let predictedCondition: 'HEALTHY' | 'UNHEALTHY' = 'HEALTHY';
+  let mangroveStatus: MangroveHealthStatus = 'HEALTHY';
+  let confidence = 0.92;
+  let modelVersion = 'field-caretaker-upload';
+  let discolorationScore = 0.08;
+  let leafCount = 160;
+  let canopyCoveragePct = 88;
+  let humanDetected = false;
+  let physicalDamageDetected = false;
+  let detections: DetectionBox[] = [];
+  let aiAssessment: AiAssessmentRecord | undefined;
+  let aiAnalysis: AiAnalysisResult | undefined;
+
+  if (!hasExplicitOverride) {
+    const prediction = await predictMangrovePhotoWithAi(store, b, env, captureId);
+    if (!prediction.ok || !prediction.predictedCondition || !prediction.mangroveStatus) {
+      return {
+        ok: false,
+        status: prediction.status,
+        error: prediction.error ?? 'AI vision classification failed.',
+      };
+    }
+    predictedCondition = prediction.predictedCondition;
+    mangroveStatus = prediction.mangroveStatus;
+    confidence = prediction.confidence ?? 0.9;
+    modelVersion = prediction.modelVersion ?? 'rhizoguard-edge-rgb-v1';
+    discolorationScore = prediction.discolorationScore ?? 0.1;
+    leafCount = prediction.leafCount ?? 120;
+    canopyCoveragePct = prediction.canopyCoveragePct ?? 70;
+    humanDetected = Boolean(prediction.humanDetected);
+    physicalDamageDetected = Boolean(prediction.physicalDamageDetected);
+    detections = prediction.detections ?? [];
+    aiAssessment = prediction.assessment;
+    aiAnalysis = prediction.aiAnalysis;
+  } else {
+    predictedCondition = b.plantCondition === 'UNHEALTHY' ? 'UNHEALTHY' : 'HEALTHY';
+    const rawStatus =
+      typeof b.mangroveStatus === 'string' ? b.mangroveStatus.trim().toUpperCase() : '';
+    mangroveStatus =
+      predictedCondition === 'HEALTHY'
+        ? 'HEALTHY'
+        : rawStatus === 'LEAF_LOSS' ||
+            rawStatus === 'PHYSICAL_DAMAGE' ||
+            rawStatus === 'CANOPY_CHANGE'
+          ? (rawStatus as MangroveHealthStatus)
+          : 'LEAF_DISCOLORATION';
+    physicalDamageDetected = mangroveStatus === 'PHYSICAL_DAMAGE';
+    discolorationScore =
+      mangroveStatus === 'LEAF_DISCOLORATION'
+        ? 0.56
+        : predictedCondition === 'HEALTHY'
+          ? 0.06
+          : 0.28;
+    leafCount = predictedCondition === 'HEALTHY' ? 164 : 88;
+    canopyCoveragePct = predictedCondition === 'HEALTHY' ? 89 : 54;
+    confidence = 1.0;
+    modelVersion =
+      predictedCondition === 'HEALTHY' ? 'field-caretaker-upload' : 'field-upload+ai-care-advisor';
+    detections = [
+      {
+        label:
+          predictedCondition === 'HEALTHY'
+            ? 'healthy_rhizophora_upload'
+            : mangroveStatus.toLowerCase(),
+        category: sanitizeDetectionCategory(undefined, mangroveStatus),
+        confidence: 1.0,
+        bbox: [70, 55, 570, 425],
+      },
+    ];
+
+    if (predictedCondition === 'UNHEALTHY') {
+      const question = [
+        `A ${actorRole === 'ADMIN' ? 'Site Admin' : 'Bantay Dagat Ranger'} (${actorName}) uploaded a photo of an UNHEALTHY Rhizophora apiculata mangrove (${formatHealthStatusLabel(mangroveStatus)}).`,
+        notes ? `Field observation note: "${notes}".` : '',
+        'Give clear, practical, step-by-step ecological care tips and rehabilitation actions to save this mangrove plant and restore healthy foliage, using visual indicator language (not medical disease diagnosis).',
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      aiAnalysis = await dispatchProviderInference(
+        store,
+        {
+          provider,
+          captureId,
+          question,
+        },
+        env
+      );
+
+      if (aiAnalysis.mode === 'preview_synthesis') {
+        aiAnalysis = {
+          ...aiAnalysis,
+          summary: `Recovery Care Plan for Unhealthy Rhizophora apiculata (${formatHealthStatusLabel(mangroveStatus)}): immediate gentle root-zone clearing, stress pruning, and 7-day tidal monitoring can help stabilize and save this mangrove.`,
+          recommended_actions: buildRehabilitationCareTips(
+            mangroveStatus,
+            notes,
+            snapshot.ph,
+            snapshot.salinity_ppt,
+            snapshot.water_temp_c,
+            snapshot.water_level_cm
+          ),
+        };
+      }
+    }
+
+    aiAssessment = {
+      capture_id: captureId,
+      model_version: modelVersion,
+      predicted_condition: predictedCondition,
+      mangrove_status: mangroveStatus,
+      discoloration_score: discolorationScore,
+      leaf_count: leafCount,
+      canopy_coverage: canopyCoveragePct,
+      confidence,
+      visual_indicators: [
+        `${formatHealthStatusLabel(mangroveStatus)} (${Math.round(confidence * 100)}% confidence)`,
+      ],
+      raw_output: {
+        predicted_condition: predictedCondition,
+        mangrove_status: mangroveStatus,
+        discoloration_score: discolorationScore,
+        leaf_count: leafCount,
+        canopy_coverage_pct: canopyCoveragePct,
+        confidence,
+      },
+    };
+  }
 
   const capture: VisionCapture = {
     id: captureId,
     station_id: STATION_ID,
     timestamp: nowIso,
-    event_type:
-      plantCondition === 'HEALTHY' ? 'FIELD_UPLOAD_HEALTHY' : `FIELD_UPLOAD_${mangroveStatus}`,
+    event_type: hasExplicitOverride
+      ? predictedCondition === 'HEALTHY'
+        ? 'FIELD_UPLOAD_HEALTHY'
+        : `FIELD_UPLOAD_${mangroveStatus}`
+      : `AI_AUTO_UPLOAD_${mangroveStatus}`,
     mangrove_status: mangroveStatus,
-    confidence: 1.0,
-    model_version:
-      plantCondition === 'HEALTHY' ? 'field-caretaker-upload' : 'field-upload+ai-care-advisor',
-    human_detected: false,
-    physical_damage_detected: isPhysicalDamage,
-    detections: [
-      {
-        label:
-          plantCondition === 'HEALTHY'
-            ? 'healthy_rhizophora_upload'
-            : mangroveStatus.toLowerCase(),
-        confidence: 1.0,
-        bbox: [70, 55, 570, 425],
-      },
-    ],
+    confidence,
+    model_version: modelVersion,
+    discoloration_score: discolorationScore,
+    leaf_count: leafCount,
+    canopy_coverage_pct: canopyCoveragePct,
+    human_detected: humanDetected,
+    physical_damage_detected: physicalDamageDetected,
+    detections,
     image_url: imgCheck.imageUrl,
-    verification_status: plantCondition === 'HEALTHY' ? 'Resolved' : 'Unverified',
+    verification_status:
+      hasExplicitOverride && predictedCondition === 'HEALTHY' ? 'Resolved' : 'Unverified',
     verification_notes: notes || undefined,
     sensor_snapshot: snapshot,
     uploaded_by_role: actorRole,
     uploaded_by_name: actorName,
-    plant_condition: plantCondition,
+    plant_condition: predictedCondition,
     upload_notes: notes || undefined,
+    ai_care_tips: predictedCondition === 'UNHEALTHY' ? aiAnalysis : undefined,
+    ai_assessment: aiAssessment,
   };
 
   store.captures = [capture, ...store.captures.slice(0, 59)];
 
+  // Evaluate vision alerts (Human Presence = low-severity observation; Physical Damage = critical; foliage stress = warning)
+  let newAlert: IncidentAlert | undefined;
+  const threatEval = evaluateVisionThreat({
+    mangrove_status: capture.mangrove_status,
+    confidence: capture.confidence,
+    human_detected: capture.human_detected,
+    physical_damage_detected: capture.physical_damage_detected,
+  });
+  if (
+    threatEval.shouldAlert &&
+    !shouldDebounceAlert(
+      store.alerts,
+      { source: 'RPI5_VISION', title: threatEval.title },
+      capture.timestamp,
+      10
+    )
+  ) {
+    newAlert = {
+      id: `vis-upl-${Date.now()}`,
+      station_id: STATION_ID,
+      timestamp: capture.timestamp,
+      source: 'RPI5_VISION',
+      severity: threatEval.severity,
+      title: threatEval.title,
+      description: threatEval.description,
+      capture_id: capture.id,
+      acknowledged: false,
+      verification_status: 'Unverified',
+      notifications: [],
+    };
+    store.alerts = [newAlert, ...store.alerts.slice(0, 99)];
+  }
+
+  appendAuditLog(
+    store,
+    actorRole,
+    'UPLOAD_PLANT_PHOTO',
+    captureId,
+    `${actorRole === 'ADMIN' ? 'Admin' : 'Ranger'} (${actorName}) uploaded mangrove photo -> AI (${modelVersion}) predicted ${predictedCondition} (${formatHealthStatusLabel(mangroveStatus)}, ${Math.round(confidence * 100)}% conf).`,
+    actorName
+  );
+  store.lastSyncedAt = nowIso;
+
+  return {
+    ok: true,
+    status: 201,
+    capture,
+    aiAnalysis: predictedCondition === 'UNHEALTHY' ? aiAnalysis : undefined,
+    aiAssessment,
+    newAlert,
+  };
+}
+
+export async function updateUploadedPlantCapture(
+  store: ServerTelemetryStore,
+  captureId: string,
+  rawBody: unknown,
+  actorRole: UserRole,
+  actorName: string,
+  env: Record<string, string | undefined>
+): Promise<{
+  ok: boolean;
+  status: number;
+  error?: string;
+  capture?: VisionCapture;
+  aiAnalysis?: AiAnalysisResult;
+}> {
+  if (!rawBody || typeof rawBody !== 'object') {
+    return { ok: false, status: 400, error: 'Update payload must be JSON.' };
+  }
+  const target = store.captures.find((c) => c.id === captureId);
+  if (!target) {
+    return { ok: false, status: 404, error: `Photo record ${captureId} not found.` };
+  }
+
+  const b = rawBody as Record<string, unknown>;
+  if (b.imageDataUrl !== undefined || b.image_url !== undefined) {
+    const imgCheck = sanitizeUploadedImageSource(b.imageDataUrl ?? b.image_url);
+    if (!imgCheck.valid || !imgCheck.imageUrl) {
+      return { ok: false, status: 400, error: imgCheck.error };
+    }
+    target.image_url = imgCheck.imageUrl;
+  }
+
+  const nextCondition =
+    b.plantCondition === 'UNHEALTHY'
+      ? 'UNHEALTHY'
+      : b.plantCondition === 'HEALTHY'
+        ? 'HEALTHY'
+        : target.plant_condition ?? (target.mangrove_status === 'HEALTHY' ? 'HEALTHY' : 'UNHEALTHY');
+
+  const rawStatus =
+    typeof b.mangroveStatus === 'string' ? b.mangroveStatus.trim().toUpperCase() : '';
+  let nextStatus: MangroveHealthStatus = target.mangrove_status;
+  if (nextCondition === 'HEALTHY') {
+    nextStatus = 'HEALTHY';
+  } else if (
+    rawStatus === 'LEAF_DISCOLORATION' ||
+    rawStatus === 'LEAF_LOSS' ||
+    rawStatus === 'PHYSICAL_DAMAGE' ||
+    rawStatus === 'CANOPY_CHANGE'
+  ) {
+    nextStatus = rawStatus as MangroveHealthStatus;
+  } else if (nextStatus === 'HEALTHY') {
+    nextStatus = 'LEAF_DISCOLORATION';
+  }
+
+  const notes =
+    typeof b.notes === 'string'
+      ? b.notes.trim().slice(0, 400)
+      : target.upload_notes ?? target.verification_notes ?? '';
+
+  target.plant_condition = nextCondition;
+  target.mangrove_status = nextStatus;
+  target.physical_damage_detected = nextStatus === 'PHYSICAL_DAMAGE';
+  target.upload_notes = notes || undefined;
+  target.verification_notes = notes || target.verification_notes;
+  target.detections = [
+    {
+      label: nextCondition === 'HEALTHY' ? 'healthy_rhizophora_baseline' : nextStatus.toLowerCase(),
+      confidence: target.confidence ?? 1.0,
+      bbox: target.detections[0]?.bbox ?? [70, 55, 570, 425],
+    },
+  ];
+  if (nextCondition === 'HEALTHY') {
+    target.verification_status = 'Resolved';
+    target.ai_care_tips = undefined;
+  } else if (target.verification_status === 'Resolved') {
+    target.verification_status = 'Unverified';
+  }
+
   let aiAnalysis: AiAnalysisResult | undefined;
-  if (plantCondition === 'UNHEALTHY') {
+  if (nextCondition === 'UNHEALTHY') {
+    const provider: AiProviderTarget =
+      b.provider === 'gemini-4-hydrogen' ||
+      b.provider === 'claude-opus-5.5' ||
+      b.provider === 'gpt-astra'
+        ? b.provider
+        : 'auto';
+    const snapshot = target.sensor_snapshot;
     const question = [
-      `A ${actorRole === 'ADMIN' ? 'Site Admin' : 'Bantay Dagat Ranger'} (${actorName}) uploaded a photo of an UNHEALTHY Rhizophora apiculata mangrove (${formatHealthStatusLabel(mangroveStatus)}).`,
-      notes ? `Field observation note: "${notes}".` : '',
-      'Give clear, practical, step-by-step ecological care tips and rehabilitation actions to save this mangrove plant and restore healthy foliage, using visual indicator language (not medical disease diagnosis).',
+      `A ${actorRole === 'ADMIN' ? 'Site Admin' : 'Bantay Dagat Ranger'} (${actorName}) updated an UNHEALTHY Rhizophora apiculata observation (${formatHealthStatusLabel(nextStatus)}).`,
+      notes ? `Updated field observation: "${notes}".` : '',
+      'Give practical conservation and rehabilitation care tips to save this mangrove and prevent destruction, using visual indicator language (never medical diagnosis).',
     ]
       .filter(Boolean)
       .join(' ');
@@ -2577,19 +3566,18 @@ export async function registerUploadedPlantCapture(
       store,
       {
         provider,
-        captureId,
+        captureId: target.id,
         question,
       },
       env
     );
 
-    // Enrich with tailored plant-rescue checklist when running built-in deterministic synthesis
     if (aiAnalysis.mode === 'preview_synthesis') {
       aiAnalysis = {
         ...aiAnalysis,
-        summary: `Recovery Care Plan for Unhealthy Rhizophora apiculata (${formatHealthStatusLabel(mangroveStatus)}): immediate gentle root-zone clearing, stress pruning, and 7-day tidal monitoring can help stabilize and save this mangrove.`,
+        summary: `Updated Care Plan for ${formatHealthStatusLabel(nextStatus)}: immediate protection, root-zone maintenance, and follow-up monitoring recommended.`,
         recommended_actions: buildRehabilitationCareTips(
-          mangroveStatus,
+          nextStatus,
           notes,
           snapshot.ph,
           snapshot.salinity_ppt,
@@ -2598,24 +3586,60 @@ export async function registerUploadedPlantCapture(
         ),
       };
     }
-
-    capture.ai_care_tips = aiAnalysis;
+    target.ai_care_tips = aiAnalysis;
   }
 
   appendAuditLog(
     store,
     actorRole,
-    'UPLOAD_PLANT_PHOTO',
-    captureId,
-    `${actorRole === 'ADMIN' ? 'Admin' : 'Ranger'} (${actorName}) uploaded a ${plantCondition === 'HEALTHY' ? 'Healthy Rhizophora (shared to Viewers)' : `Unhealthy Rhizophora (${formatHealthStatusLabel(mangroveStatus)} — AI care tips generated)`}.`,
+    'EDIT_PLANT_PHOTO',
+    target.id,
+    `${actorRole === 'ADMIN' ? 'Admin' : 'Ranger'} (${actorName}) updated photo ${target.id} (${nextCondition}, ${formatHealthStatusLabel(nextStatus)}).`,
     actorName
   );
+  store.lastSyncedAt = new Date().toISOString();
 
   return {
     ok: true,
-    status: 201,
-    capture,
+    status: 200,
+    capture: target,
     aiAnalysis,
   };
 }
+
+export function deleteUploadedPlantCapture(
+  store: ServerTelemetryStore,
+  captureId: string,
+  actorRole: UserRole,
+  actorName: string
+): {
+  ok: boolean;
+  status: number;
+  error?: string;
+  deletedId?: string;
+} {
+  const index = store.captures.findIndex((c) => c.id === captureId);
+  if (index < 0) {
+    return { ok: false, status: 404, error: `Photo record ${captureId} not found.` };
+  }
+  const [removed] = store.captures.splice(index, 1);
+  // Remove linked unacknowledged alerts only if they belong to this removed manual/capture record
+  store.alerts = store.alerts.filter((a) => a.capture_id !== captureId);
+  appendAuditLog(
+    store,
+    actorRole,
+    'DELETE_PLANT_PHOTO',
+    captureId,
+    `${actorRole === 'ADMIN' ? 'Admin' : 'Ranger'} (${actorName}) removed photo record ${captureId} (${formatHealthStatusLabel(removed.mangrove_status)}).`,
+    actorName
+  );
+  store.lastSyncedAt = new Date().toISOString();
+
+  return {
+    ok: true,
+    status: 200,
+    deletedId: captureId,
+  };
+}
+
 

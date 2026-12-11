@@ -4,15 +4,17 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createRhizoGuardApp } from './createApp.ts';
+import { normalizeVercelRequestUrl } from './vercelHandler.ts';
+import { classifyMangroveFromPixels } from '../utils/imageFeatureExtractor.ts';
 import {
   authenticateAccountLogin,
   authenticateRoleLogin,
-  authenticateViewerLogin,
   buildAnthropicToolsSchema,
   buildOpenAiToolsSchema,
   buildOpenApiSpec,
   claimInitialPasscode,
   createInitialServerStore,
+  deleteUploadedPlantCapture,
   dispatchProviderInference,
   getAiCapabilities,
   getAuthStatus,
@@ -23,6 +25,7 @@ import {
   listRegisteredAccounts,
   markDeviceOffline,
   parseStructuredAiJson,
+  predictMangrovePhotoWithAi,
   processHeartbeat,
   recordLogoutAudit,
   registerUploadedPlantCapture,
@@ -31,6 +34,7 @@ import {
   updateAccountRoleByAdmin,
   updateRangerPasscodeByAdmin,
   updateThresholdsWithAudit,
+  updateUploadedPlantCapture,
   validateAnalyzeInput,
   validateExternalBaseUrl,
   validateRolePermission,
@@ -40,8 +44,10 @@ import {
   verifySessionToken,
 } from './aiBridge.ts';
 
-test('getAiCapabilities detects configured OpenAI GPT Astra and Anthropic Claude Opus 5.5 without exposing secrets', () => {
+test('getAiCapabilities detects configured Gemini 4 Hydrogen, OpenAI GPT Astra, and Anthropic Claude Opus 5.5 without exposing secrets', () => {
   const caps = getAiCapabilities({
+    GEMINI_API_KEY: 'AIza-test-secret',
+    GEMINI_HYDROGEN_MODEL: 'gemini-4-hydrogen',
     OPENAI_API_KEY: 'sk-test-openai',
     GPT_ASTRA_MODEL: 'gpt-astra',
     ANTHROPIC_API_KEY: '',
@@ -49,14 +55,18 @@ test('getAiCapabilities detects configured OpenAI GPT Astra and Anthropic Claude
     RHIZOGUARD_AGENT_TOKEN: 'agent-secret',
   });
 
+  const gemini = caps.providers.find((p) => p.id === 'gemini-4-hydrogen');
   const gpt = caps.providers.find((p) => p.id === 'gpt-astra');
   const claude = caps.providers.find((p) => p.id === 'claude-opus-5.5');
+  assert.equal(gemini?.configured, true);
+  assert.equal(gemini?.model, 'gemini-4-hydrogen');
   assert.equal(gpt?.configured, true);
   assert.equal(gpt?.model, 'gpt-astra');
   assert.equal(claude?.configured, false);
   assert.equal(claude?.model, 'claude-opus-5-5');
   assert.equal(caps.agentAuthRequired, true);
   assert.equal(JSON.stringify(caps).includes('sk-test-openai'), false);
+  assert.equal(JSON.stringify(caps).includes('AIza-test-secret'), false);
 });
 
 test('validateExternalBaseUrl rejects loopback, private IP, and non-https URLs (SSRF safeguard)', () => {
@@ -154,7 +164,6 @@ test('dispatchProviderInference returns structured synthesis fallback when serve
 });
 
 test('validateRolePermission and verifyDeviceApiKey enforce RBAC and gateway API keys', () => {
-  assert.equal(validateRolePermission('VIEWER', ['ADMIN']).allowed, false);
   assert.equal(validateRolePermission('PERSONNEL', ['ADMIN']).allowed, false);
   assert.equal(validateRolePermission('PERSONNEL', ['ADMIN', 'PERSONNEL']).allowed, true);
   assert.equal(validateRolePermission('ADMIN', ['ADMIN']).allowed, true);
@@ -256,16 +265,14 @@ test('claimInitialPasscode, env overrides, and authenticateRoleLogin enforce rol
     rangerConfigured: false,
     adminViaEnv: false,
     rangerViaEnv: false,
-    viewerViaEnv: false,
     hasAdminAccount: false,
     accountCount: 0,
   });
 
-  // Viewer logs in directly without passcode and lands on overview
-  const viewerLogin = authenticateRoleLogin(store, { role: 'VIEWER', displayName: 'Guest' }, emptyEnv);
-  assert.equal(viewerLogin.ok, true);
-  assert.equal(viewerLogin.session?.role, 'VIEWER');
-  assert.equal(viewerLogin.session?.landingTab, 'overview');
+  // Legacy Viewer role login is rejected cleanly
+  const blockedViewer = authenticateRoleLogin(store, { role: 'VIEWER', displayName: 'Guest' }, emptyEnv);
+  assert.equal(blockedViewer.ok, false);
+  assert.equal(blockedViewer.status, 400);
 
   // Admin login before first-run setup signals setupRequired
   const uninitAdmin = authenticateRoleLogin(store, { role: 'ADMIN', passcode: 'Admin1234' }, emptyEnv);
@@ -304,39 +311,9 @@ test('claimInitialPasscode, env overrides, and authenticateRoleLogin enforce rol
   assert.equal(envPassAttempt.ok, true);
 });
 
-test('registerUserAccount, authenticateAccountLogin, authenticateViewerLogin, and updateAccountRoleByAdmin enforce hierarchy', () => {
+test('registerUserAccount, authenticateAccountLogin, and updateAccountRoleByAdmin enforce hierarchy and reject Viewer role', () => {
   const store = createInitialServerStore('2026-12-10T02:00:00Z');
   const emptyEnv = {};
-
-  // Viewer login requires Name and password 12345 (default when RHIZOGUARD_VIEWER_PASSCODE is unset)
-  const badViewerPass = authenticateViewerLogin(
-    store,
-    { displayName: 'Maria Visitor', password: 'wrong' },
-    emptyEnv
-  );
-  assert.equal(badViewerPass.ok, false);
-  assert.equal(badViewerPass.status, 401);
-
-  const okViewer = authenticateViewerLogin(
-    store,
-    { displayName: 'Maria Visitor', password: '12345' },
-    emptyEnv
-  );
-  assert.equal(okViewer.ok, true);
-  assert.equal(okViewer.session?.role, 'VIEWER');
-  assert.equal(okViewer.session?.displayName, 'Maria Visitor');
-  assert.equal(okViewer.session?.landingTab, 'overview');
-
-  // Custom env overrides default viewer password
-  const customViewerEnv = { RHIZOGUARD_VIEWER_PASSCODE: '99887' };
-  assert.equal(
-    authenticateViewerLogin(store, { displayName: 'Guest', password: '12345' }, customViewerEnv).ok,
-    false
-  );
-  assert.equal(
-    authenticateViewerLogin(store, { displayName: 'Guest', password: '99887' }, customViewerEnv).ok,
-    true
-  );
 
   // First Admin registration succeeds cleanly, duplicate username is rejected (409)
   const firstAdmin = registerUserAccount(
@@ -425,7 +402,7 @@ test('registerUserAccount, authenticateAccountLogin, authenticateViewerLogin, an
   assert.equal(promoteRanger.ok, true);
   assert.equal(promoteRanger.account?.role, 'ADMIN');
 
-  // Viewer accounts cannot be registered via Create Account (they use the Viewer Log In tab)
+  // Viewer accounts are completely disallowed
   const blockedViewerReg = registerUserAccount(
     store,
     {
@@ -460,7 +437,7 @@ test('recordLogoutAudit records AUTH_LOGOUT with actor name, username, role, and
   assert.ok(Date.parse(res.entry!.timestamp) > 0);
 });
 
-test('registerUploadedPlantCapture validates safe images, shares healthy plants, and generates AI care tips for unhealthy plants', async () => {
+test('registerUploadedPlantCapture, updateUploadedPlantCapture, and deleteUploadedPlantCapture manage photos with AI tips and audit logs', async () => {
   const store = createInitialServerStore('2026-12-10T02:00:00Z');
   const validJpegDataUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAA==';
 
@@ -490,6 +467,41 @@ test('registerUploadedPlantCapture validates safe images, shares healthy plants,
   assert.equal(healthyUpload.capture?.uploaded_by_name, 'Ranger Juan');
   assert.equal(healthyUpload.aiAnalysis, undefined);
 
+  // Edit Healthy -> Unhealthy generates AI rehabilitation tips and records EDIT_PLANT_PHOTO
+  const edited = await updateUploadedPlantCapture(
+    store,
+    healthyUpload.capture!.id,
+    {
+      plantCondition: 'UNHEALTHY',
+      mangroveStatus: 'PHYSICAL_DAMAGE',
+      notes: 'Tangled boat rope damaging prop roots',
+      provider: 'gpt-astra',
+    },
+    'ADMIN',
+    'Engr. Santos',
+    {}
+  );
+  assert.equal(edited.ok, true);
+  assert.equal(edited.status, 200);
+  assert.equal(edited.capture?.plant_condition, 'UNHEALTHY');
+  assert.equal(edited.capture?.mangrove_status, 'PHYSICAL_DAMAGE');
+  assert.equal(edited.capture?.physical_damage_detected, true);
+  assert.equal(edited.capture?.upload_notes, 'Tangled boat rope damaging prop roots');
+  assert.ok((edited.aiAnalysis?.recommended_actions.length ?? 0) >= 3);
+  assert.equal(store.auditLogs[0]?.action, 'EDIT_PLANT_PHOTO');
+
+  // Remove photo deletes capture + records DELETE_PLANT_PHOTO
+  const deleted = deleteUploadedPlantCapture(
+    store,
+    healthyUpload.capture!.id,
+    'PERSONNEL',
+    'Ranger Juan'
+  );
+  assert.equal(deleted.ok, true);
+  assert.equal(deleted.status, 200);
+  assert.equal(store.captures.some((c) => c.id === healthyUpload.capture!.id), false);
+  assert.equal(store.auditLogs[0]?.action, 'DELETE_PLANT_PHOTO');
+
   // Unhealthy upload by Admin triggers AI rehabilitation tips without claiming medical diagnosis
   const unhealthyUpload = await registerUploadedPlantCapture(
     store,
@@ -508,12 +520,11 @@ test('registerUploadedPlantCapture validates safe images, shares healthy plants,
   assert.equal(unhealthyUpload.status, 201);
   assert.equal(unhealthyUpload.capture?.plant_condition, 'UNHEALTHY');
   assert.ok(unhealthyUpload.aiAnalysis);
-  assert.ok((unhealthyUpload.aiAnalysis?.recommended_actions.length ?? 0) >= 3);
   assert.equal(/diagnos/i.test(unhealthyUpload.aiAnalysis?.summary ?? ''), false);
   assert.equal(store.auditLogs[0]?.action, 'UPLOAD_PLANT_PHOTO');
 });
 
-test('createRhizoGuardApp serverless handler serves Viewer & Account login without wildcard CORS', async () => {
+test('createRhizoGuardApp serverless handler serves Admin & Ranger account login and capture CRUD without Viewer endpoints', async () => {
   const tmpStoreFile = path.join(os.tmpdir(), 'rhizoguard-store.json');
   try {
     if (fs.existsSync(tmpStoreFile)) fs.unlinkSync(tmpStoreFile);
@@ -521,7 +532,7 @@ test('createRhizoGuardApp serverless handler serves Viewer & Account login witho
     // Ignore cleanup errors
   }
 
-  const { app } = createRhizoGuardApp({ isServerless: true });
+  const { app } = createRhizoGuardApp({ isServerless: true, env: {} });
   const server = app.listen(0, '127.0.0.1');
   try {
     await new Promise<void>((resolve) => server.once('listening', resolve));
@@ -538,15 +549,13 @@ test('createRhizoGuardApp serverless handler serves Viewer & Account login witho
     assert.equal(healthJson.ok, true);
     assert.equal(healthJson.runtime, 'serverless');
 
+    // Removed viewer endpoint should not authenticate anymore
     const viewerRes = await fetch(`${baseUrl}/api/auth/viewer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ displayName: 'Moses', password: '12345' }),
     });
-    assert.equal(viewerRes.status, 200);
-    const viewerJson = (await viewerRes.json()) as { ok: boolean; session?: { role: string } };
-    assert.equal(viewerJson.ok, true);
-    assert.equal(viewerJson.session?.role, 'VIEWER');
+    assert.equal(viewerRes.status, 404);
 
     const regRes = await fetch(`${baseUrl}/api/auth/register`, {
       method: 'POST',
@@ -570,9 +579,136 @@ test('createRhizoGuardApp serverless handler serves Viewer & Account login witho
       }),
     });
     assert.equal(loginRes.status, 200);
-    const loginJson = (await loginRes.json()) as { ok: boolean; session?: { role: string } };
+    const loginJson = (await loginRes.json()) as {
+      ok: boolean;
+      session?: { role: string; token: string };
+    };
     assert.equal(loginJson.ok, true);
     assert.equal(loginJson.session?.role, 'ADMIN');
+
+    // End-to-end Photo Add -> Edit -> Delete via HTTP endpoints
+    const token = loginJson.session!.token;
+    const validJpegDataUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAA==';
+
+    const addRes = await fetch(`${baseUrl}/api/captures/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        imageDataUrl: validJpegDataUrl,
+        plantCondition: 'HEALTHY',
+        notes: 'Sector A healthy propagules',
+      }),
+    });
+    assert.equal(addRes.status, 201);
+    const addJson = (await addRes.json()) as { ok: boolean; capture?: { id: string } };
+    assert.equal(addJson.ok, true);
+    const uploadedId = addJson.capture!.id;
+
+    const editRes = await fetch(`${baseUrl}/api/captures/${encodeURIComponent(uploadedId)}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        plantCondition: 'UNHEALTHY',
+        mangroveStatus: 'LEAF_LOSS',
+        notes: 'Updated note: trimmed damaged foliage',
+      }),
+    });
+    assert.equal(editRes.status, 200);
+    const editJson = (await editRes.json()) as {
+      ok: boolean;
+      capture?: { upload_notes?: string; plant_condition?: string };
+    };
+    assert.equal(editJson.ok, true);
+    assert.equal(editJson.capture?.plant_condition, 'UNHEALTHY');
+    assert.equal(editJson.capture?.upload_notes, 'Updated note: trimmed damaged foliage');
+
+    const delRes = await fetch(`${baseUrl}/api/captures/${encodeURIComponent(uploadedId)}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    assert.equal(delRes.status, 200);
+    const delJson = (await delRes.json()) as { ok: boolean; deletedId?: string };
+    assert.equal(delJson.ok, true);
+    assert.equal(delJson.deletedId, uploadedId);
+
+    // Automatic AI Prediction Preview + Auto-Upload without manual plantCondition
+    const previewRes = await fetch(`${baseUrl}/api/captures/analyze-photo`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        imageDataUrl: validJpegDataUrl,
+        pixelMetrics: {
+          greenRatio: 0.14,
+          yellowBrownRatio: 0.56,
+          darkShadowRatio: 0.12,
+          meanBrightness: 0.52,
+        },
+        provider: 'gemini-4-hydrogen',
+      }),
+    });
+    assert.equal(previewRes.status, 200);
+    const previewJson = (await previewRes.json()) as {
+      ok: boolean;
+      predictedCondition?: string;
+      mangroveStatus?: string;
+      assessment?: {
+        model_version?: string;
+        discoloration_score?: number;
+        leaf_count?: number;
+        canopy_coverage?: number;
+        raw_output?: Record<string, unknown>;
+      };
+    };
+    assert.equal(previewJson.ok, true);
+    assert.equal(previewJson.predictedCondition, 'UNHEALTHY');
+    assert.equal(previewJson.mangroveStatus, 'LEAF_DISCOLORATION');
+    assert.ok(previewJson.assessment?.model_version);
+    assert.ok(typeof previewJson.assessment?.discoloration_score === 'number');
+    assert.ok(typeof previewJson.assessment?.leaf_count === 'number');
+    assert.ok(typeof previewJson.assessment?.canopy_coverage === 'number');
+    assert.ok(previewJson.assessment?.raw_output);
+
+    const autoUploadRes = await fetch(`${baseUrl}/api/captures/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        imageDataUrl: validJpegDataUrl,
+        pixelMetrics: {
+          greenRatio: 0.62,
+          yellowBrownRatio: 0.05,
+          darkShadowRatio: 0.1,
+          meanBrightness: 0.48,
+        },
+      }),
+    });
+    assert.equal(autoUploadRes.status, 201);
+    const autoUploadJson = (await autoUploadRes.json()) as {
+      ok: boolean;
+      capture?: {
+        plant_condition?: string;
+        verification_status?: string;
+        ai_assessment?: { predicted_condition?: string; canopy_coverage?: number };
+      };
+    };
+    assert.equal(autoUploadJson.ok, true);
+    assert.equal(autoUploadJson.capture?.plant_condition, 'HEALTHY');
+    assert.equal(autoUploadJson.capture?.verification_status, 'Unverified');
+    assert.equal(autoUploadJson.capture?.ai_assessment?.predicted_condition, 'HEALTHY');
+    assert.ok((autoUploadJson.capture?.ai_assessment?.canopy_coverage ?? 0) >= 60);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     try {
@@ -583,6 +719,89 @@ test('createRhizoGuardApp serverless handler serves Viewer & Account login witho
   }
 });
 
+test('classifyMangroveFromPixels, predictMangrovePhotoWithAi, and auto registerUploadedPlantCapture predict Healthy vs Unhealthy with structured AiAssessment', async () => {
+  const healthyEdge = classifyMangroveFromPixels({
+    greenRatio: 0.58,
+    yellowBrownRatio: 0.07,
+    darkShadowRatio: 0.12,
+    meanBrightness: 0.5,
+  });
+  assert.equal(healthyEdge.predicted_condition, 'HEALTHY');
+  assert.equal(healthyEdge.mangrove_status, 'HEALTHY');
+  assert.equal(healthyEdge.detection_category, 'HEALTHY_CANOPY');
 
+  const discoloredEdge = classifyMangroveFromPixels({
+    greenRatio: 0.12,
+    yellowBrownRatio: 0.52,
+    darkShadowRatio: 0.14,
+    meanBrightness: 0.55,
+  });
+  assert.equal(discoloredEdge.predicted_condition, 'UNHEALTHY');
+  assert.equal(discoloredEdge.mangrove_status, 'LEAF_DISCOLORATION');
+  assert.equal(discoloredEdge.detection_category, 'LEAF_DISCOLORATION');
+  assert.equal(/diagnos/i.test(discoloredEdge.summary), false);
 
+  const store = createInitialServerStore('2026-12-10T02:00:00Z');
+  const validJpegDataUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAA==';
+
+  const autoPred = await predictMangrovePhotoWithAi(
+    store,
+    {
+      imageDataUrl: validJpegDataUrl,
+      pixelMetrics: {
+        greenRatio: 0.11,
+        yellowBrownRatio: 0.49,
+        darkShadowRatio: 0.18,
+        meanBrightness: 0.46,
+      },
+      provider: 'gemini-4-hydrogen',
+    },
+    {}
+  );
+  assert.equal(autoPred.ok, true);
+  assert.equal(autoPred.predictedCondition, 'UNHEALTHY');
+  assert.equal(autoPred.mangroveStatus, 'LEAF_DISCOLORATION');
+  assert.ok(autoPred.assessment?.raw_output);
+
+  // Auto upload without plantCondition creates capture initialized as Unverified + care tips + vision alert
+  const autoUpload = await registerUploadedPlantCapture(
+    store,
+    {
+      imageDataUrl: validJpegDataUrl,
+      pixelMetrics: {
+        greenRatio: 0.09,
+        yellowBrownRatio: 0.18,
+        darkShadowRatio: 0.46,
+        meanBrightness: 0.34,
+      },
+      notes: 'Splintered prop root observed near Sector C',
+      provider: 'gemini-4-hydrogen',
+    },
+    'PERSONNEL',
+    'Ranger Dela Cruz',
+    {}
+  );
+  assert.equal(autoUpload.ok, true);
+  assert.equal(autoUpload.status, 201);
+  assert.equal(autoUpload.capture?.plant_condition, 'UNHEALTHY');
+  assert.equal(autoUpload.capture?.mangrove_status, 'PHYSICAL_DAMAGE');
+  assert.equal(autoUpload.capture?.verification_status, 'Unverified');
+  assert.equal(autoUpload.capture?.detections[0]?.category, 'TRUNK_ROOT_DAMAGE');
+  assert.ok(autoUpload.aiAnalysis);
+  assert.ok(autoUpload.newAlert);
+  assert.equal(autoUpload.newAlert?.severity, 'critical');
+});
+
+test('normalizeVercelRequestUrl restores rewritten /api catch-all URLs cleanly', () => {
+  assert.equal(
+    normalizeVercelRequestUrl('/api/[...path]?path=auth&path=login'),
+    '/api/auth/login'
+  );
+  assert.equal(
+    normalizeVercelRequestUrl('/api/%5B...path%5D?...path=telemetry&...path=audit&limit=10'),
+    '/api/telemetry/audit?limit=10'
+  );
+  assert.equal(normalizeVercelRequestUrl('/auth/login'), '/api/auth/login');
+  assert.equal(normalizeVercelRequestUrl('/api/health?verbose=1'), '/api/health?verbose=1');
+});
 

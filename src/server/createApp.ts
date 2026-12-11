@@ -6,13 +6,13 @@ import {
   appendAuditLog,
   authenticateAccountLogin,
   authenticateRoleLogin,
-  authenticateViewerLogin,
   buildAgentContextPayload,
   buildAnthropicToolsSchema,
   buildOpenAiToolsSchema,
   buildOpenApiSpec,
   claimInitialPasscode,
   createInitialServerStore,
+  deleteUploadedPlantCapture,
   dispatchProviderInference,
   getAiCapabilities,
   getAuthStatus,
@@ -21,6 +21,7 @@ import {
   ingestServerPacket,
   listRegisteredAccounts,
   markDeviceOffline,
+  predictMangrovePhotoWithAi,
   processHeartbeat,
   recordAiAssessment,
   recordDetections,
@@ -32,6 +33,7 @@ import {
   updateAccountRoleByAdmin,
   updateRangerPasscodeByAdmin,
   updateThresholdsWithAudit,
+  updateUploadedPlantCapture,
   validateAnalyzeInput,
   verifyAgentBearerToken,
   verifyDeviceApiKey,
@@ -42,6 +44,7 @@ import type { UserRole, VerificationStatus } from '../types/telemetry.ts';
 export interface CreateAppOptions {
   isServerless?: boolean;
   port?: number;
+  env?: Record<string, string | undefined>;
 }
 
 const SERVERLESS_STORE_PATH = path.join(os.tmpdir(), 'rhizoguard-store.json');
@@ -150,7 +153,8 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   broadcastSseEvent: (eventType: string, payload: unknown) => void;
 } {
   const isServerless = Boolean(options.isServerless);
-  const port = options.port ?? (Number(process.env.PORT) || 3000);
+  const appEnv = options.env ?? process.env;
+  const port = options.port ?? (Number(appEnv.PORT) || 3000);
 
   const app = express();
   app.set('trust proxy', 1);
@@ -177,7 +181,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-device-api-key');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
       }
     }
     if (req.method === 'OPTIONS') {
@@ -360,7 +364,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
 
   // AI provider capabilities (safe status only — never exposes secret values)
   app.get('/api/ai/capabilities', (_req: Request, res: Response) => {
-    res.json(getAiCapabilities(process.env));
+    res.json(getAiCapabilities(appEnv));
   });
 
   // OpenAPI 3.1.0 Spec for GPT Astra Actions & OpenAI Agents SDK
@@ -372,9 +376,12 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   // Dual Tool Manifest for GPT Astra (OpenAI Tools) & Claude Opus 5.5 (Anthropic Tools + MCP)
   app.get('/api/ai/tools', (req: Request, res: Response) => {
     const origin = resolveRequestOrigin(req);
-    const capabilities = getAiCapabilities(process.env);
+    const capabilities = getAiCapabilities(appEnv);
     res.json({
       models: {
+        gemini_4_hydrogen:
+          capabilities.providers.find((p) => p.id === 'gemini-4-hydrogen')?.model ??
+          'gemini-4-hydrogen',
         gpt_astra: capabilities.providers.find((p) => p.id === 'gpt-astra')?.model ?? 'gpt-astra',
         claude_opus_5_5:
           capabilities.providers.find((p) => p.id === 'claude-opus-5.5')?.model ?? 'claude-opus-5-5',
@@ -408,7 +415,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
       res.status(400).json({ ok: false, error: parsed.error ?? 'Invalid analysis request.' });
       return;
     }
-    const result = await dispatchProviderInference(store, parsed.data, process.env);
+    const result = await dispatchProviderInference(store, parsed.data, appEnv);
     res.json(result);
   });
 
@@ -423,45 +430,33 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   app.get('/api/auth/status', (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      ...getAuthStatus(store, process.env),
+      ...getAuthStatus(store, appEnv),
     });
   });
 
   app.post('/api/auth/register', (req: Request, res: Response) => {
     const verified = verifySessionToken(req.headers.authorization, store.auth.sessionSecret);
     const actorRole = verified.valid && verified.role === 'ADMIN' ? 'ADMIN' : undefined;
-    const result = registerUserAccount(store, req.body, process.env, actorRole);
-    if (result.ok) saveIfServerless();
-    res.status(result.status).json(result);
-  });
-
-  app.post('/api/auth/viewer', (req: Request, res: Response) => {
-    const result = authenticateViewerLogin(store, req.body, process.env);
+    const result = registerUserAccount(store, req.body, appEnv, actorRole);
     if (result.ok) saveIfServerless();
     res.status(result.status).json(result);
   });
 
   app.post('/api/auth/setup', (req: Request, res: Response) => {
-    const result = claimInitialPasscode(store, req.body, process.env);
+    const result = claimInitialPasscode(store, req.body, appEnv);
     if (result.ok) saveIfServerless();
     res.status(result.status).json(result);
   });
 
   app.post('/api/auth/login', (req: Request, res: Response) => {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    if (body.mode === 'viewer') {
-      const result = authenticateViewerLogin(store, body, process.env);
-      if (result.ok) saveIfServerless();
-      res.status(result.status).json(result);
-      return;
-    }
     if (typeof body.username === 'string' && body.username.trim().length > 0) {
       const result = authenticateAccountLogin(store, body);
       if (result.ok) saveIfServerless();
       res.status(result.status).json(result);
       return;
     }
-    const result = authenticateRoleLogin(store, body, process.env);
+    const result = authenticateRoleLogin(store, body, appEnv);
     if (result.ok) saveIfServerless();
     res.status(result.status).json(result);
   });
@@ -502,7 +497,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   });
 
   app.post('/api/auth/ranger-passcode', requireSessionRole(['ADMIN']), (req: Request, res: Response) => {
-    const result = updateRangerPasscodeByAdmin(store, req.body, process.env);
+    const result = updateRangerPasscodeByAdmin(store, req.body, appEnv);
     if (result.ok) saveIfServerless();
     res.status(result.status).json(result);
   });
@@ -571,7 +566,17 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
     res.json({ ok: true, lastSyncedAt: store.lastSyncedAt });
   });
 
-  // Rhizophora Photo Upload (ADMIN & PERSONNEL Rangers only; Healthy -> Viewers, Unhealthy -> AI Care Tips)
+  // Automatic AI Photo Health Prediction Preview (ADMIN & PERSONNEL Rangers only)
+  app.post(
+    '/api/captures/analyze-photo',
+    requireSessionRole(['ADMIN', 'PERSONNEL']),
+    async (req: Request, res: Response) => {
+      const result = await predictMangrovePhotoWithAi(store, req.body, appEnv);
+      res.status(result.status).json(result);
+    }
+  );
+
+  // Rhizophora Photo Management: Add (Auto-Predict) / Edit / Remove (ADMIN & PERSONNEL Rangers only)
   app.post(
     '/api/captures/upload',
     requireSessionRole(['ADMIN', 'PERSONNEL']),
@@ -583,18 +588,87 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
           : actorRole === 'ADMIN'
             ? 'Site Admin'
             : 'Field Ranger';
-      const result = await registerUploadedPlantCapture(store, req.body, actorRole, actorName, process.env);
+      const result = await registerUploadedPlantCapture(store, req.body, actorRole, actorName, appEnv);
       if (!result.ok) {
         res.status(result.status).json(result);
         return;
       }
       saveIfServerless();
       broadcastSseEvent('capture_uploaded', { capture: result.capture });
+      if (result.newAlert) {
+        broadcastSseEvent('alert_created', { alert: result.newAlert });
+      }
       broadcastSseEvent('audit_updated', {});
       res.status(result.status).json({
         ok: true,
         capture: result.capture,
         aiAnalysis: result.aiAnalysis,
+        aiAssessment: result.aiAssessment,
+        newAlert: result.newAlert,
+        auditLogs: store.auditLogs,
+      });
+    }
+  );
+
+  app.patch(
+    '/api/captures/:captureId',
+    requireSessionRole(['ADMIN', 'PERSONNEL']),
+    async (req: Request, res: Response) => {
+      const captureId = String(req.params.captureId ?? '');
+      const actorRole = (res.locals.actorRole as UserRole) ?? 'PERSONNEL';
+      const actorName =
+        typeof res.locals.displayName === 'string' && res.locals.displayName.trim()
+          ? res.locals.displayName.trim()
+          : actorRole === 'ADMIN'
+            ? 'Site Admin'
+            : 'Field Ranger';
+      const result = await updateUploadedPlantCapture(
+        store,
+        captureId,
+        req.body,
+        actorRole,
+        actorName,
+        appEnv
+      );
+      if (!result.ok) {
+        res.status(result.status).json(result);
+        return;
+      }
+      saveIfServerless();
+      broadcastSseEvent('capture_updated', { capture: result.capture });
+      broadcastSseEvent('audit_updated', {});
+      res.status(result.status).json({
+        ok: true,
+        capture: result.capture,
+        aiAnalysis: result.aiAnalysis,
+        auditLogs: store.auditLogs,
+      });
+    }
+  );
+
+  app.delete(
+    '/api/captures/:captureId',
+    requireSessionRole(['ADMIN', 'PERSONNEL']),
+    (req: Request, res: Response) => {
+      const captureId = String(req.params.captureId ?? '');
+      const actorRole = (res.locals.actorRole as UserRole) ?? 'PERSONNEL';
+      const actorName =
+        typeof res.locals.displayName === 'string' && res.locals.displayName.trim()
+          ? res.locals.displayName.trim()
+          : actorRole === 'ADMIN'
+            ? 'Site Admin'
+            : 'Field Ranger';
+      const result = deleteUploadedPlantCapture(store, captureId, actorRole, actorName);
+      if (!result.ok) {
+        res.status(result.status).json(result);
+        return;
+      }
+      saveIfServerless();
+      broadcastSseEvent('capture_deleted', { captureId: result.deletedId });
+      broadcastSseEvent('audit_updated', {});
+      res.status(result.status).json({
+        ok: true,
+        deletedId: result.deletedId,
         auditLogs: store.auditLogs,
       });
     }

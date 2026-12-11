@@ -16,7 +16,7 @@ export type VerificationStatus =
   | 'False Positive'
   | 'Resolved';
 
-export type UserRole = 'ADMIN' | 'PERSONNEL' | 'VIEWER';
+export type UserRole = 'ADMIN' | 'PERSONNEL';
 
 export type AlertSeverity = 'observation' | 'warning' | 'critical';
 
@@ -73,10 +73,40 @@ export interface AlertThresholds {
   water_level_cm: MetricThreshold;
 }
 
+export type DetectionCategory =
+  | 'HEALTHY_CANOPY'
+  | 'LEAF_DISCOLORATION'
+  | 'LEAF_LOSS'
+  | 'CANOPY_CHANGE'
+  | 'HUMAN_PRESENCE'
+  | 'BRANCH_DAMAGE'
+  | 'TRUNK_ROOT_DAMAGE';
+
+export interface PixelColorMetrics {
+  greenRatio: number;
+  yellowBrownRatio: number;
+  darkShadowRatio: number;
+  meanBrightness: number;
+}
+
 export interface DetectionBox {
   label: string;
+  category?: DetectionCategory;
   confidence: number;
   bbox: [number, number, number, number]; // [x1, y1, x2, y2] in 640x480 coordinate space
+}
+
+export interface AiAssessmentRecord {
+  capture_id: string;
+  model_version: string;
+  predicted_condition: 'HEALTHY' | 'UNHEALTHY';
+  mangrove_status: MangroveHealthStatus;
+  discoloration_score: number;
+  leaf_count: number;
+  canopy_coverage: number;
+  confidence: number;
+  visual_indicators: string[];
+  raw_output: Record<string, unknown>;
 }
 
 export interface VisionCapture {
@@ -102,6 +132,7 @@ export interface VisionCapture {
   plant_condition?: 'HEALTHY' | 'UNHEALTHY';
   upload_notes?: string;
   ai_care_tips?: AiAnalysisResult;
+  ai_assessment?: AiAssessmentRecord;
 }
 
 export interface AuditLogEntry {
@@ -202,12 +233,12 @@ export interface ThesisMetrics {
 
 export type ActiveTab = 'overview' | 'vision' | 'alerts' | 'console';
 
-export type AiProviderTarget = 'auto' | 'gpt-astra' | 'claude-opus-5.5';
+export type AiProviderTarget = 'auto' | 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5';
 
 export interface AiProviderStatus {
-  id: 'gpt-astra' | 'claude-opus-5.5';
+  id: 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5';
   label: string;
-  vendor: 'OpenAI' | 'Anthropic';
+  vendor: 'Google' | 'OpenAI' | 'Anthropic';
   model: string;
   configured: boolean;
   endpointPath: string;
@@ -230,7 +261,7 @@ export interface AiCapabilities {
 export interface AiAnalysisResult {
   ok: boolean;
   mode: 'live_ai' | 'preview_synthesis';
-  provider: 'gpt-astra' | 'claude-opus-5.5';
+  provider: 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5';
   model: string;
   latency_ms: number;
   integration_status: 'connected' | 'server_key_required' | 'upstream_error';
@@ -259,7 +290,6 @@ export interface AuthStatusInfo {
   rangerConfigured: boolean;
   adminViaEnv: boolean;
   rangerViaEnv: boolean;
-  viewerViaEnv: boolean;
   hasAdminAccount: boolean;
   accountCount: number;
 }

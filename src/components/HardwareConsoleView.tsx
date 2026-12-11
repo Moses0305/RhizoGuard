@@ -253,7 +253,6 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
   const authSessionLogs = React.useMemo(() => {
     const AUTH_ACTIONS = new Set([
       'AUTH_LOGIN',
-      'AUTH_VIEWER_LOGIN',
       'AUTH_REGISTER',
       'AUTH_LOGOUT',
     ]);
@@ -340,9 +339,15 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
     try {
       const res = await runAiAssessment({ provider: selectedAiProvider });
       setAiReport(res);
+      const label =
+        res.provider === 'gemini-4-hydrogen'
+          ? 'Gemini 4 Hydrogen'
+          : res.provider === 'claude-opus-5.5'
+            ? 'Claude Opus 5.5'
+            : 'GPT Astra';
       onNotifyToast(
         'AI Assessment Ready',
-        `${res.provider === 'gpt-astra' ? 'GPT Astra' : 'Claude Opus 5.5'} (${res.model}) completed site synthesis.`
+        `${label} (${res.model}) completed site synthesis.`
       );
     } catch (err) {
       onNotifyToast(
@@ -1332,6 +1337,7 @@ def flush_sqlite_queue(conn):
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {(aiCaps?.providers ?? [
+              { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', model: 'gemini-4-hydrogen', configured: false },
               { id: 'gpt-astra', label: 'GPT Astra', model: 'gpt-astra', configured: false },
               { id: 'claude-opus-5.5', label: 'Claude Opus 5.5', model: 'claude-opus-5-5', configured: false },
             ]).map((prov) => (
@@ -1368,6 +1374,7 @@ def flush_sqlite_queue(conn):
               >
                 {(
                   [
+                    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
                     { id: 'gpt-astra', label: 'GPT Astra' },
                     { id: 'claude-opus-5.5', label: 'Claude Opus 5.5' },
                     { id: 'auto', label: 'Auto' },
@@ -1414,7 +1421,12 @@ def flush_sqlite_queue(conn):
               <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3.5 space-y-2 text-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-emerald-700 dark:text-emerald-300">
-                    {aiReport.provider === 'gpt-astra' ? 'GPT Astra' : 'Claude Opus 5.5'} · {aiReport.model}
+                    {aiReport.provider === 'gemini-4-hydrogen'
+                      ? 'Gemini 4 Hydrogen'
+                      : aiReport.provider === 'claude-opus-5.5'
+                        ? 'Claude Opus 5.5'
+                        : 'GPT Astra'}{' '}
+                    · {aiReport.model}
                   </span>
                   <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                     {aiReport.mode === 'live_ai' ? `Live · ${aiReport.latency_ms} ms` : 'Built-in Synthesis'}
@@ -1567,7 +1579,7 @@ def flush_sqlite_queue(conn):
                 Registered Accounts &amp; Role Hierarchy
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                Manage LGU Admin and Ranger (<code className="font-mono">PERSONNEL</code>) accounts for Tawsan Mangrove Forest Ecopark. Visitors use the dedicated Viewer Log In tab.
+                Manage LGU Admin and Ranger (<code className="font-mono">PERSONNEL</code>) accounts for Tawsan Mangrove Forest Ecopark conservation &amp; patrol operations.
               </p>
             </div>
           </div>
@@ -1749,7 +1761,7 @@ def flush_sqlite_queue(conn):
               Session Access Audit Logs (Log Ins &amp; Log Outs)
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-              Complete Asia/Manila date and timestamp history of every Admin, Ranger, and Viewer log in, account signup, and log out.
+              Complete Asia/Manila date and timestamp history of every Admin and Ranger log in, account signup, and log out.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -1787,7 +1799,7 @@ def flush_sqlite_queue(conn):
 
         {authSessionLogs.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-300 dark:border-teal-400/20 px-4 py-5 text-center text-xs text-slate-600 dark:text-slate-400">
-            No {authAuditFilter === 'LOGINS' ? 'log in' : authAuditFilter === 'LOGOUTS' ? 'log out' : 'session'} events recorded yet. Events appear automatically whenever an Admin, Ranger, or Viewer signs in or out.
+            No {authAuditFilter === 'LOGINS' ? 'log in' : authAuditFilter === 'LOGOUTS' ? 'log out' : 'session'} events recorded yet. Events appear automatically whenever an Admin or Ranger signs in or out.
           </div>
         ) : (
           <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-teal-400/20">
@@ -1811,15 +1823,9 @@ def flush_sqlite_queue(conn):
                     ? 'Log Out'
                     : isRegister
                       ? 'Account Created'
-                      : entry.action === 'AUTH_VIEWER_LOGIN'
-                        ? 'Viewer Log In'
-                        : 'Log In';
+                      : 'Log In';
                   const roleLabel =
-                    entry.actor_role === 'ADMIN'
-                      ? 'Admin'
-                      : entry.actor_role === 'PERSONNEL'
-                        ? 'Ranger'
-                        : 'Viewer';
+                    entry.actor_role === 'ADMIN' ? 'Admin' : 'Ranger';
                   return (
                     <tr key={entry.id}>
                       <td className="px-3.5 py-2.5 font-mono whitespace-nowrap text-slate-700 dark:text-slate-200">

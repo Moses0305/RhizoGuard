@@ -61,7 +61,7 @@ export function saveViewModePreference(mode: DashboardViewMode): void {
 export function loadUserRolePreference(): UserRole {
   if (typeof window === 'undefined') return 'ADMIN';
   const saved = window.localStorage.getItem(STORAGE_KEYS.USER_ROLE);
-  if (saved === 'PERSONNEL' || saved === 'VIEWER' || saved === 'ADMIN') return saved;
+  if (saved === 'PERSONNEL' || saved === 'ADMIN') return saved;
   return 'ADMIN';
 }
 

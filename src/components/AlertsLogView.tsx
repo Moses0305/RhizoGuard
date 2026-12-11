@@ -62,7 +62,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
   const canReview = userRole === 'ADMIN' || userRole === 'PERSONNEL';
 
   const visibleAuditLogs = useMemo(() => {
-    const AUTH_SET = new Set(['AUTH_LOGIN', 'AUTH_VIEWER_LOGIN', 'AUTH_REGISTER', 'AUTH_LOGOUT']);
+    const AUTH_SET = new Set(['AUTH_LOGIN', 'AUTH_REGISTER', 'AUTH_LOGOUT']);
     return auditLogs
       .filter((entry) => {
         // Keep Log In / Log Out session history restricted to Admins
@@ -299,7 +299,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
         </div>
         {!canReview && (
           <span className="text-xs font-medium text-amber-700 dark:text-amber-300">
-            Read-only Viewer Role — switch to Ranger or Admin to acknowledge alerts.
+            Ranger or Admin access required to acknowledge alerts.
           </span>
         )}
       </div>
@@ -471,7 +471,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {isAdmin
-                ? 'Tracks Admin, Ranger, and Viewer log ins & log outs (with date and timestamp), plant uploads, threshold updates, and verifications.'
+                ? 'Tracks Admin and Ranger log ins & log outs (with date and timestamp), photo edits/uploads, threshold updates, and verifications.'
                 : 'Tracks ranger verifications, plant uploads, and alert acknowledgements.'}
             </p>
           </div>
