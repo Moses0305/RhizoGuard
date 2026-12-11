@@ -16,9 +16,11 @@ export type VerificationStatus =
   | 'False Positive'
   | 'Resolved';
 
-export type AlertSeverity = 'warning' | 'critical';
+export type UserRole = 'ADMIN' | 'PERSONNEL' | 'VIEWER';
 
-export type AlertSource = 'ESP32_HYDROLOGY' | 'RPI5_VISION';
+export type AlertSeverity = 'observation' | 'warning' | 'critical';
+
+export type AlertSource = 'ESP32_HYDROLOGY' | 'RPI5_VISION' | 'DEVICE_HEARTBEAT';
 
 export type DeliveryStatus = 'Sent' | 'Delivered' | 'Acknowledged';
 
@@ -60,6 +62,8 @@ export interface CalibrationConfig {
 export interface MetricThreshold {
   min: number;
   max: number;
+  source: string;
+  updated_by?: string;
 }
 
 export interface AlertThresholds {
@@ -82,6 +86,10 @@ export interface VisionCapture {
   event_type: string;
   mangrove_status: MangroveHealthStatus;
   confidence: number;
+  model_version?: string;
+  discoloration_score?: number;
+  leaf_count?: number;
+  canopy_coverage_pct?: number;
   human_detected: boolean;
   physical_damage_detected: boolean;
   detections: DetectionBox[];
@@ -89,6 +97,31 @@ export interface VisionCapture {
   verification_status: VerificationStatus;
   verification_notes?: string;
   sensor_snapshot: RawSensorValues;
+  uploaded_by_role?: UserRole;
+  uploaded_by_name?: string;
+  plant_condition?: 'HEALTHY' | 'UNHEALTHY';
+  upload_notes?: string;
+  ai_care_tips?: AiAnalysisResult;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  actor_role: UserRole;
+  actor_name?: string;
+  actor_username?: string;
+  action: string;
+  target: string;
+  details: string;
+}
+
+export interface StationDeviceStatus {
+  device_id: string;
+  gateway_type: string;
+  status: 'ONLINE' | 'OFFLINE';
+  last_heartbeat_at: string;
+  offline_threshold_seconds: number;
+  firmware_mode: 'MOCK_PRESENTATION' | 'GATEWAY_READY';
 }
 
 export interface LguNotificationRecord {
@@ -203,11 +236,40 @@ export interface AiAnalysisResult {
   integration_status: 'connected' | 'server_key_required' | 'upstream_error';
   status_note?: string;
   summary: string;
-  ecological_diagnosis: string;
+  visual_indicator_summary: string;
   hydrology_correlation: string;
   urgency_level: 'normal' | 'attention' | 'urgent';
   recommended_actions: string[];
   lgu_dispatch_note: string;
   generated_at: string;
 }
+
+export interface AuthSessionInfo {
+  token: string;
+  role: UserRole;
+  displayName: string;
+  username?: string;
+  landingTab: ActiveTab;
+  issuedAt: string;
+  expiresAt: string;
+}
+
+export interface AuthStatusInfo {
+  adminConfigured: boolean;
+  rangerConfigured: boolean;
+  adminViaEnv: boolean;
+  rangerViaEnv: boolean;
+  viewerViaEnv: boolean;
+  hasAdminAccount: boolean;
+  accountCount: number;
+}
+
+export interface RegisteredAccountSummary {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  createdAt: string;
+}
+
 

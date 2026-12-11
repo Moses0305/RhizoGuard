@@ -1,19 +1,21 @@
 import React from 'react';
 import {
   AlertTriangle,
+  Camera,
   Check,
   ExternalLink,
   Send,
   ShieldAlert,
   X,
 } from 'lucide-react';
-import type { IncidentAlert } from '../types/telemetry';
+import type { IncidentAlert, UserRole } from '../types/telemetry';
 import { formatFullTimestamp } from '../utils/telemetryLogic';
 
 interface AlertDrawerProps {
   open: boolean;
   onClose: () => void;
   alerts: IncidentAlert[];
+  userRole: UserRole;
   onAcknowledgeAlert: (alertId: string) => void;
   onDispatchNotification: (alertId: string) => void;
   onInspectCapture: (captureId: string) => void;
@@ -24,6 +26,7 @@ export const AlertDrawer: React.FC<AlertDrawerProps> = ({
   open,
   onClose,
   alerts,
+  userRole,
   onAcknowledgeAlert,
   onDispatchNotification,
   onInspectCapture,
@@ -32,6 +35,7 @@ export const AlertDrawer: React.FC<AlertDrawerProps> = ({
   if (!open) return null;
 
   const unackCount = alerts.filter((a) => !a.acknowledged).length;
+  const canReview = userRole === 'ADMIN' || userRole === 'PERSONNEL';
 
   return (
     <div
@@ -47,7 +51,7 @@ export const AlertDrawer: React.FC<AlertDrawerProps> = ({
               id="alert-drawer-title"
               className="text-base font-semibold text-slate-900 dark:text-slate-100"
             >
-              Incident & Alert Drawer
+              Incident &amp; Alert Drawer
             </h2>
             <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400 font-mono">
               {unackCount} unacknowledged · {alerts.length} total logged
@@ -70,12 +74,13 @@ export const AlertDrawer: React.FC<AlertDrawerProps> = ({
                 All parameters nominal
               </p>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                No threshold breaches or vision threats recorded yet.
+                No threshold breaches or visual indicator alerts recorded yet.
               </p>
             </div>
           ) : (
             alerts.slice(0, 12).map((alert) => {
               const isCritical = alert.severity === 'critical';
+              const isObservation = alert.severity === 'observation';
               const latestNotif = alert.notifications[0];
 
               return (
@@ -89,6 +94,11 @@ export const AlertDrawer: React.FC<AlertDrawerProps> = ({
                         <span className="inline-flex items-center gap-1 text-red-600 dark:text-red-400">
                           <ShieldAlert className="h-3.5 w-3.5" />
                           Critical
+                        </span>
+                      ) : isObservation ? (
+                        <span className="inline-flex items-center gap-1 text-cyan-700 dark:text-cyan-300">
+                          <Camera className="h-3.5 w-3.5" />
+                          Observation
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
@@ -121,7 +131,7 @@ export const AlertDrawer: React.FC<AlertDrawerProps> = ({
                   )}
 
                   <div className="mt-3 flex flex-wrap items-center gap-2">
-                    {!alert.acknowledged && (
+                    {!alert.acknowledged && canReview && (
                       <button
                         type="button"
                         onClick={() => onAcknowledgeAlert(alert.id)}
@@ -131,14 +141,16 @@ export const AlertDrawer: React.FC<AlertDrawerProps> = ({
                         Mark as Checked
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => onDispatchNotification(alert.id)}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-teal-400/25 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-teal-950/60 transition-colors"
-                    >
-                      <Send className="h-3.5 w-3.5" />
-                      Notify LGU
-                    </button>
+                    {canReview && (
+                      <button
+                        type="button"
+                        onClick={() => onDispatchNotification(alert.id)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-teal-400/25 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-teal-950/60 transition-colors"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        Notify LGU
+                      </button>
+                    )}
                     {alert.capture_id && (
                       <button
                         type="button"

@@ -18,10 +18,26 @@ export const DEFAULT_CALIBRATION: CalibrationConfig = {
 };
 
 export const DEFAULT_THRESHOLDS: AlertThresholds = {
-  ph: { min: 6.5, max: 8.5 },
-  salinity_ppt: { min: 15.0, max: 35.0 },
-  water_temp_c: { min: 23.0, max: 33.5 },
-  water_level_cm: { min: 25.0, max: 145.0 },
+  ph: {
+    min: 6.5,
+    max: 8.5,
+    source: 'DENR DAO 2016-08 Class SC Marine/Estuarine Water Quality',
+  },
+  salinity_ppt: {
+    min: 15.0,
+    max: 35.0,
+    source: 'Kathiresan & Bingham (2001) — Rhizophora apiculata brackish tolerance',
+  },
+  water_temp_c: {
+    min: 23.0,
+    max: 33.5,
+    source: 'BFAR Estuarine Mangrove & Coastal Thermal Guidelines',
+  },
+  water_level_cm: {
+    min: 25.0,
+    max: 145.0,
+    source: 'Tawsan Ecopark Tidal Datum Reference (JSN-SR04T)',
+  },
 };
 
 export function clamp(value: number, min: number, max: number): number {
@@ -169,7 +185,7 @@ export function evaluateSensorThresholds(
 
 export interface VisionThreatEvaluation {
   shouldAlert: boolean;
-  severity: 'warning' | 'critical';
+  severity: 'observation' | 'warning' | 'critical';
   title: string;
   description: string;
 }
@@ -185,9 +201,9 @@ export function evaluateVisionThreat(capture: {
   if (capture.human_detected || capture.mangrove_status === 'HUMAN_PRESENCE') {
     return {
       shouldAlert: true,
-      severity: 'critical',
-      title: 'Unauthorized Human Presence Detected',
-      description: `Raspberry Pi 5 AI Vision flagged human intrusion inside protected Rhizophora apiculata zone (${pct}% confidence).`,
+      severity: 'observation',
+      title: 'Human Presence Observation',
+      description: `Raspberry Pi 5 visual detector logged human activity near Rhizophora apiculata (${pct}% confidence). Observation only — no identity tracking or automatic threat status.`,
     };
   }
 
@@ -195,8 +211,8 @@ export function evaluateVisionThreat(capture: {
     return {
       shouldAlert: true,
       severity: 'critical',
-      title: 'Mangrove Physical Damage Detected',
-      description: `Broken branches or severed prop roots detected by Pi Camera Module 3 (${pct}% confidence).`,
+      title: 'Visible Structural Damage Indicator',
+      description: `Visual indicator of broken branches or severed prop roots flagged by Pi Camera Module 3 (${pct}% confidence).`,
     };
   }
 
@@ -206,27 +222,47 @@ export function evaluateVisionThreat(capture: {
       severity: capture.confidence >= 0.85 ? 'critical' : 'warning',
       title:
         capture.mangrove_status === 'LEAF_LOSS'
-          ? 'Canopy Defoliation / Leaf Loss'
-          : 'Significant Canopy Structure Change',
-      description: `AI canopy segmentation identified ${capture.mangrove_status.toLowerCase().replace('_', ' ')} (${pct}% confidence).`,
+          ? 'Visible Canopy Thinning / Leaf Loss Indicator'
+          : 'Visible Canopy Structure Shift Indicator',
+      description: `Visual indicator model flagged ${capture.mangrove_status.toLowerCase().replace('_', ' ')} (${pct}% confidence) for ranger review.`,
     };
   }
 
   if (capture.mangrove_status === 'LEAF_DISCOLORATION') {
     return {
       shouldAlert: true,
-      severity: capture.confidence >= 0.9 ? 'critical' : 'warning',
-      title: 'Early Leaf Discoloration (Chlorosis)',
-      description: `Foliage health classifier detected yellowing/chlorotic stress on Rhizophora leaves (${pct}% confidence).`,
+      severity: capture.confidence >= 0.9 ? 'warning' : 'warning',
+      title: 'Visible Leaf Discoloration Indicator',
+      description: `Visual indicator classifier flagged yellowing foliage on Rhizophora apiculata (${pct}% confidence) for human verification.`,
     };
   }
 
   return {
     shouldAlert: false,
-    severity: 'warning',
-    title: 'Healthy Mangrove Canopy',
-    description: `Routine check confirmed healthy Rhizophora apiculata foliage (${pct}% confidence).`,
+    severity: 'observation',
+    title: 'Healthy Canopy Visual Indicator',
+    description: `Routine check recorded healthy Rhizophora apiculata foliage (${pct}% confidence).`,
   };
+}
+
+export function shouldDebounceAlert(
+  existingAlerts: IncidentAlert[],
+  matchKey: { metric_key?: string; source: IncidentAlert['source']; title: string },
+  timestampIso: string,
+  cooldownMinutes = 10
+): boolean {
+  const targetMs = Date.parse(timestampIso);
+  if (Number.isNaN(targetMs)) return false;
+  const windowMs = cooldownMinutes * 60 * 1000;
+
+  return existingAlerts.some((a) => {
+    const sameTarget = matchKey.metric_key
+      ? a.metric_key === matchKey.metric_key && a.title === matchKey.title
+      : a.source === matchKey.source && a.title === matchKey.title;
+    if (!sameTarget) return false;
+    const prevMs = Date.parse(a.timestamp);
+    return !Number.isNaN(prevMs) && Math.abs(targetMs - prevMs) <= windowMs;
+  });
 }
 
 export function filterVisionCaptures(
@@ -383,6 +419,7 @@ export function generateTelemetryCsv(
       'timestamp',
       'event_type',
       'mangrove_status',
+      'model_version',
       'confidence',
       'human_detected',
       'physical_damage_detected',
@@ -402,6 +439,7 @@ export function generateTelemetryCsv(
         c.timestamp,
         c.event_type,
         c.mangrove_status,
+        c.model_version ?? 'rhizoguard-vis-v1.0-mock',
         c.confidence,
         c.human_detected,
         c.physical_damage_detected,
@@ -489,6 +527,7 @@ export function formatManilaTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleTimeString('en-US', {
+    timeZone: 'Asia/Manila',
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
@@ -499,6 +538,7 @@ export function formatFullTimestamp(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString('en-US', {
+    timeZone: 'Asia/Manila',
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
@@ -506,6 +546,35 @@ export function formatFullTimestamp(iso: string): string {
     second: '2-digit',
     hour12: false,
   });
+}
+
+export function formatManilaDateTime(iso: string): {
+  date: string;
+  time: string;
+  full: string;
+} {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    return { date: iso, time: '', full: iso };
+  }
+  const date = d.toLocaleDateString('en-US', {
+    timeZone: 'Asia/Manila',
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+  });
+  const time = d.toLocaleTimeString('en-US', {
+    timeZone: 'Asia/Manila',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+  });
+  return {
+    date,
+    time: `${time} PHT`,
+    full: `${date} · ${time} PHT`,
+  };
 }
 
 export function formatHealthStatusLabel(status: MangroveHealthStatus): string {
@@ -606,8 +675,20 @@ export function getSanctuaryHealthSummary(
   latestReading: SensorReading | undefined,
   latestCapture: VisionCapture | undefined,
   alerts: IncidentAlert[],
-  thresholds: AlertThresholds
+  thresholds: AlertThresholds,
+  deviceOnline = true
 ): SanctuaryHealthSummary {
+  if (!deviceOnline) {
+    return {
+      tone: 'critical',
+      headline: 'Station Offline — Missed Gateway Heartbeat',
+      subtext:
+        'Raspberry Pi 5 gateway missed its scheduled heartbeat check. Offline SQLite buffering will sync queued telemetry when restored.',
+      primaryActionLabel: 'View Latest Alert',
+      primaryActionTarget: 'alerts',
+    };
+  }
+
   const openCritical = alerts.find((a) => !a.acknowledged && a.severity === 'critical');
   if (openCritical) {
     return {
@@ -640,10 +721,21 @@ export function getSanctuaryHealthSummary(
   if (openWarning) {
     return {
       tone: 'attention',
-      headline: 'Mangrove Area Needs Attention — Yellowing Leaves Spotted',
+      headline: `Mangrove Area Needs Attention — ${openWarning.title}`,
       subtext: openWarning.description,
       primaryActionLabel: openWarning.capture_id ? 'Inspect Camera Photo' : 'View Latest Alert',
       primaryActionTarget: openWarning.capture_id ? 'vision' : 'alerts',
+    };
+  }
+
+  const openObservation = alerts.find((a) => !a.acknowledged && a.severity === 'observation');
+  if (openObservation) {
+    return {
+      tone: 'attention',
+      headline: `Observation Logged — ${openObservation.title}`,
+      subtext: openObservation.description,
+      primaryActionLabel: openObservation.capture_id ? 'Inspect Camera Photo' : 'View Latest Alert',
+      primaryActionTarget: openObservation.capture_id ? 'vision' : 'alerts',
     };
   }
 
@@ -653,10 +745,7 @@ export function getSanctuaryHealthSummary(
     latestCapture.verification_status === 'Unverified'
   ) {
     return {
-      tone:
-        latestCapture.human_detected || latestCapture.physical_damage_detected
-          ? 'critical'
-          : 'attention',
+      tone: latestCapture.physical_damage_detected ? 'critical' : 'attention',
       headline: `Mangrove Area Needs Attention — ${formatHealthStatusLabel(latestCapture.mangrove_status)}`,
       subtext: getRecommendedAction(latestCapture.mangrove_status),
       primaryActionLabel: 'Inspect Camera Photo',
@@ -668,7 +757,7 @@ export function getSanctuaryHealthSummary(
     tone: 'healthy',
     headline: 'Sanctuary Healthy — All Water & Tree Checks Normal',
     subtext:
-      'Water acidity, saltiness, tide depth, and mangrove canopy checks are all within safe coastal levels.',
+      'Water acidity, saltiness, tide depth, and mangrove visual indicators are all within safe coastal levels.',
     primaryActionLabel: 'Inspect Camera Photo',
     primaryActionTarget: 'vision',
   };

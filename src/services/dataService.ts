@@ -1,11 +1,14 @@
 import type {
   AlertThresholds,
+  AuditLogEntry,
   CalibrationConfig,
   CloudIntegrationConfig,
   IncidentAlert,
   IngestionPayload,
   LguNotificationRecord,
   SensorReading,
+  StationDeviceStatus,
+  UserRole,
   VerificationStatus,
   VisionCapture,
 } from '../types/telemetry';
@@ -15,9 +18,12 @@ import {
   DEFAULT_THRESHOLDS,
   evaluateSensorThresholds,
   evaluateVisionThreat,
+  shouldDebounceAlert,
 } from '../utils/telemetryLogic';
 import {
   createSeedAlerts,
+  createSeedAuditLogs,
+  createSeedDeviceStatus,
   createSeedSensorReadings,
   createSeedVisionCaptures,
   DEFAULT_CLOUD_CONFIG,
@@ -34,6 +40,9 @@ const STORAGE_KEYS = {
   CLOUD_CONFIG: 'rhizoguard_cloud_config_v1',
   THEME: 'rhizoguard_theme_v1',
   VIEW_MODE: 'rhizoguard_view_mode_v1',
+  USER_ROLE: 'rhizoguard_user_role_v1',
+  AUDIT_LOGS: 'rhizoguard_audit_logs_v1',
+  DEVICE_STATUS: 'rhizoguard_device_status_v1',
 };
 
 export type DashboardViewMode = 'field' | 'engineer';
@@ -49,6 +58,18 @@ export function saveViewModePreference(mode: DashboardViewMode): void {
   window.localStorage.setItem(STORAGE_KEYS.VIEW_MODE, mode);
 }
 
+export function loadUserRolePreference(): UserRole {
+  if (typeof window === 'undefined') return 'ADMIN';
+  const saved = window.localStorage.getItem(STORAGE_KEYS.USER_ROLE);
+  if (saved === 'PERSONNEL' || saved === 'VIEWER' || saved === 'ADMIN') return saved;
+  return 'ADMIN';
+}
+
+export function saveUserRolePreference(role: UserRole): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.setItem(STORAGE_KEYS.USER_ROLE, role);
+}
+
 export interface PersistedState {
   readings: SensorReading[];
   captures: VisionCapture[];
@@ -56,6 +77,8 @@ export interface PersistedState {
   calibration: CalibrationConfig;
   thresholds: AlertThresholds;
   cloudConfig: CloudIntegrationConfig;
+  auditLogs: AuditLogEntry[];
+  deviceStatus: StationDeviceStatus;
 }
 
 function safeParse<T>(raw: string | null, fallback: T): T {
@@ -78,6 +101,35 @@ export function saveThemePreference(theme: 'dark' | 'light'): void {
   window.localStorage.setItem(STORAGE_KEYS.THEME, theme);
 }
 
+function normalizeThresholds(raw: AlertThresholds): AlertThresholds {
+  return {
+    ph: {
+      min: Number(raw?.ph?.min ?? DEFAULT_THRESHOLDS.ph.min),
+      max: Number(raw?.ph?.max ?? DEFAULT_THRESHOLDS.ph.max),
+      source: raw?.ph?.source || DEFAULT_THRESHOLDS.ph.source,
+      updated_by: raw?.ph?.updated_by,
+    },
+    salinity_ppt: {
+      min: Number(raw?.salinity_ppt?.min ?? DEFAULT_THRESHOLDS.salinity_ppt.min),
+      max: Number(raw?.salinity_ppt?.max ?? DEFAULT_THRESHOLDS.salinity_ppt.max),
+      source: raw?.salinity_ppt?.source || DEFAULT_THRESHOLDS.salinity_ppt.source,
+      updated_by: raw?.salinity_ppt?.updated_by,
+    },
+    water_temp_c: {
+      min: Number(raw?.water_temp_c?.min ?? DEFAULT_THRESHOLDS.water_temp_c.min),
+      max: Number(raw?.water_temp_c?.max ?? DEFAULT_THRESHOLDS.water_temp_c.max),
+      source: raw?.water_temp_c?.source || DEFAULT_THRESHOLDS.water_temp_c.source,
+      updated_by: raw?.water_temp_c?.updated_by,
+    },
+    water_level_cm: {
+      min: Number(raw?.water_level_cm?.min ?? DEFAULT_THRESHOLDS.water_level_cm.min),
+      max: Number(raw?.water_level_cm?.max ?? DEFAULT_THRESHOLDS.water_level_cm.max),
+      source: raw?.water_level_cm?.source || DEFAULT_THRESHOLDS.water_level_cm.source,
+      updated_by: raw?.water_level_cm?.updated_by,
+    },
+  };
+}
+
 export function loadInitialState(): PersistedState {
   const anchorIso = new Date().toISOString();
   if (typeof window === 'undefined') {
@@ -88,6 +140,8 @@ export function loadInitialState(): PersistedState {
       calibration: DEFAULT_CALIBRATION,
       thresholds: DEFAULT_THRESHOLDS,
       cloudConfig: DEFAULT_CLOUD_CONFIG,
+      auditLogs: createSeedAuditLogs(anchorIso),
+      deviceStatus: createSeedDeviceStatus(anchorIso),
     };
   }
 
@@ -95,9 +149,8 @@ export function loadInitialState(): PersistedState {
     window.localStorage.getItem(STORAGE_KEYS.CALIBRATION),
     DEFAULT_CALIBRATION
   );
-  const thresholds = safeParse(
-    window.localStorage.getItem(STORAGE_KEYS.THRESHOLDS),
-    DEFAULT_THRESHOLDS
+  const thresholds = normalizeThresholds(
+    safeParse(window.localStorage.getItem(STORAGE_KEYS.THRESHOLDS), DEFAULT_THRESHOLDS)
   );
   const cloudConfig = safeParse(
     window.localStorage.getItem(STORAGE_KEYS.CLOUD_CONFIG),
@@ -132,6 +185,19 @@ export function loadInitialState(): PersistedState {
     alerts = createSeedAlerts(anchorIso);
   }
 
+  let auditLogs = safeParse<AuditLogEntry[] | null>(
+    window.localStorage.getItem(STORAGE_KEYS.AUDIT_LOGS),
+    null
+  );
+  if (!auditLogs) {
+    auditLogs = createSeedAuditLogs(anchorIso);
+  }
+
+  const deviceStatus = safeParse<StationDeviceStatus>(
+    window.localStorage.getItem(STORAGE_KEYS.DEVICE_STATUS),
+    createSeedDeviceStatus(anchorIso)
+  );
+
   return {
     readings,
     captures,
@@ -139,6 +205,8 @@ export function loadInitialState(): PersistedState {
     calibration,
     thresholds,
     cloudConfig,
+    auditLogs,
+    deviceStatus,
   };
 }
 
@@ -172,6 +240,16 @@ export function persistCloudConfig(config: CloudIntegrationConfig): void {
   window.localStorage.setItem(STORAGE_KEYS.CLOUD_CONFIG, JSON.stringify(config));
 }
 
+export function persistAuditLogs(logs: AuditLogEntry[]): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.setItem(STORAGE_KEYS.AUDIT_LOGS, JSON.stringify(logs.slice(0, 120)));
+}
+
+export function persistDeviceStatus(status: StationDeviceStatus): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.setItem(STORAGE_KEYS.DEVICE_STATUS, JSON.stringify(status));
+}
+
 export function resetAllDemoData(): PersistedState {
   const anchorIso = new Date().toISOString();
   const state: PersistedState = {
@@ -181,6 +259,8 @@ export function resetAllDemoData(): PersistedState {
     calibration: DEFAULT_CALIBRATION,
     thresholds: DEFAULT_THRESHOLDS,
     cloudConfig: DEFAULT_CLOUD_CONFIG,
+    auditLogs: createSeedAuditLogs(anchorIso),
+    deviceStatus: createSeedDeviceStatus(anchorIso),
   };
   persistReadings(state.readings);
   persistCaptures(state.captures);
@@ -188,6 +268,8 @@ export function resetAllDemoData(): PersistedState {
   persistCalibration(state.calibration);
   persistThresholds(state.thresholds);
   persistCloudConfig(state.cloudConfig);
+  persistAuditLogs(state.auditLogs);
+  persistDeviceStatus(state.deviceStatus);
   return state;
 }
 
@@ -453,7 +535,8 @@ export async function processIngestionPacket(
   payload: IngestionPayload,
   calibration: CalibrationConfig,
   thresholds: AlertThresholds,
-  cloudConfig: CloudIntegrationConfig
+  cloudConfig: CloudIntegrationConfig,
+  existingAlerts: IncidentAlert[] = []
 ): Promise<{
   reading: SensorReading;
   capture?: VisionCapture;
@@ -475,6 +558,16 @@ export async function processIngestionPacket(
   const violations = evaluateSensorThresholds(calibrated, thresholds);
 
   for (const v of violations) {
+    if (
+      shouldDebounceAlert(
+        [...newAlerts, ...existingAlerts],
+        { metric_key: v.metric_key, source: 'ESP32_HYDROLOGY', title: v.title },
+        payload.timestamp,
+        10
+      )
+    ) {
+      continue;
+    }
     const alert: IncidentAlert = {
       id: `alt-${Date.now()}-${v.metric_key}`,
       station_id: payload.station_id,
@@ -505,6 +598,7 @@ export async function processIngestionPacket(
       event_type: v.event_type,
       mangrove_status: v.mangrove_status,
       confidence: v.confidence,
+      model_version: 'rhizoguard-vis-v1.0-mock',
       human_detected: v.human_detected,
       physical_damage_detected: v.physical_damage_detected,
       detections: v.detections,
@@ -517,7 +611,15 @@ export async function processIngestionPacket(
     };
 
     const threatEval = evaluateVisionThreat(v);
-    if (threatEval.shouldAlert) {
+    if (
+      threatEval.shouldAlert &&
+      !shouldDebounceAlert(
+        [...newAlerts, ...existingAlerts],
+        { source: 'RPI5_VISION', title: threatEval.title },
+        payload.timestamp,
+        10
+      )
+    ) {
       const visionAlert: IncidentAlert = {
         id: `alt-${Date.now()}-vision`,
         station_id: payload.station_id,

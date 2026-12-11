@@ -1,8 +1,10 @@
 import type {
+  AuditLogEntry,
   CloudIntegrationConfig,
   IncidentAlert,
   RawSensorValues,
   SensorReading,
+  StationDeviceStatus,
   VisionCapture,
 } from '../types/telemetry';
 import { applyCalibration, DEFAULT_CALIBRATION, roundTo } from '../utils/telemetryLogic.ts';
@@ -95,6 +97,10 @@ export function createSeedVisionCaptures(anchorIso = '2026-12-09T11:00:00Z'): Vi
       event_type: 'SCHEDULED_HEALTH_CHECK',
       mangrove_status: 'LEAF_DISCOLORATION',
       confidence: 0.91,
+      model_version: 'rhizoguard-vis-v1.0-mock',
+      discoloration_score: 0.38,
+      leaf_count: 142,
+      canopy_coverage_pct: 79,
       human_detected: false,
       physical_damage_detected: false,
       detections: [
@@ -115,9 +121,13 @@ export function createSeedVisionCaptures(anchorIso = '2026-12-09T11:00:00Z'): Vi
       id: 'cap-105',
       station_id: STATION_ID,
       timestamp: minsAgo(95),
-      event_type: 'MOTION_TRIGGER_INTRUSION',
+      event_type: 'MOTION_TRIGGER_OBSERVATION',
       mangrove_status: 'HUMAN_PRESENCE',
       confidence: 0.95,
+      model_version: 'rhizoguard-vis-v1.0-mock',
+      discoloration_score: 0.08,
+      leaf_count: 118,
+      canopy_coverage_pct: 74,
       human_detected: true,
       physical_damage_detected: false,
       detections: [
@@ -127,7 +137,7 @@ export function createSeedVisionCaptures(anchorIso = '2026-12-09T11:00:00Z'): Vi
       ],
       image_url: VISION_IMAGE_PATHS.HUMAN_PRESENCE,
       verification_status: 'Confirmed Threat',
-      verification_notes: 'Bantay Dagat patrol intercepted illegal mangrove cutter near Sector B.',
+      verification_notes: 'Bantay Dagat patrol confirmed unauthorized cutting activity after human review.',
       sensor_snapshot: {
         ph: 7.28,
         ec_ms_cm: 36.5,
@@ -143,6 +153,10 @@ export function createSeedVisionCaptures(anchorIso = '2026-12-09T11:00:00Z'): Vi
       event_type: 'STRUCTURAL_ANOMALY_SCAN',
       mangrove_status: 'PHYSICAL_DAMAGE',
       confidence: 0.89,
+      model_version: 'rhizoguard-vis-v1.0-mock',
+      discoloration_score: 0.14,
+      leaf_count: 96,
+      canopy_coverage_pct: 68,
       human_detected: false,
       physical_damage_detected: true,
       detections: [
@@ -167,6 +181,10 @@ export function createSeedVisionCaptures(anchorIso = '2026-12-09T11:00:00Z'): Vi
       event_type: 'CANOPY_DENSITY_SURVEY',
       mangrove_status: 'LEAF_LOSS',
       confidence: 0.84,
+      model_version: 'rhizoguard-vis-v1.0-mock',
+      discoloration_score: 0.22,
+      leaf_count: 82,
+      canopy_coverage_pct: 61,
       human_detected: false,
       physical_damage_detected: false,
       detections: [
@@ -190,6 +208,10 @@ export function createSeedVisionCaptures(anchorIso = '2026-12-09T11:00:00Z'): Vi
       event_type: 'SCHEDULED_HEALTH_CHECK',
       mangrove_status: 'HEALTHY',
       confidence: 0.97,
+      model_version: 'rhizoguard-vis-v1.0-mock',
+      discoloration_score: 0.04,
+      leaf_count: 164,
+      canopy_coverage_pct: 91,
       human_detected: false,
       physical_damage_detected: false,
       detections: [
@@ -198,7 +220,7 @@ export function createSeedVisionCaptures(anchorIso = '2026-12-09T11:00:00Z'): Vi
       ],
       image_url: VISION_IMAGE_PATHS.HEALTHY,
       verification_status: 'Resolved',
-      verification_notes: 'Baseline canopy chlorophyll density nominal.',
+      verification_notes: 'Baseline canopy chlorophyll visual indicator nominal.',
       sensor_snapshot: {
         ph: 7.46,
         ec_ms_cm: 39.2,
@@ -221,9 +243,9 @@ export function createSeedAlerts(anchorIso = '2026-12-09T11:00:00Z'): IncidentAl
       timestamp: minsAgo(14),
       source: 'RPI5_VISION',
       severity: 'warning',
-      title: 'Early Leaf Discoloration (Chlorosis)',
+      title: 'Visible Leaf Discoloration Indicator',
       description:
-        'Foliage health classifier detected yellowing/chlorotic stress on Rhizophora apiculata leaves (91% confidence).',
+        'Visual indicator classifier flagged yellowing foliage on Rhizophora apiculata (91% confidence) for ranger review.',
       capture_id: 'cap-106',
       acknowledged: false,
       verification_status: 'Unverified',
@@ -245,10 +267,10 @@ export function createSeedAlerts(anchorIso = '2026-12-09T11:00:00Z'): IncidentAl
       station_id: STATION_ID,
       timestamp: minsAgo(95),
       source: 'RPI5_VISION',
-      severity: 'critical',
-      title: 'Unauthorized Human Presence Detected',
+      severity: 'observation',
+      title: 'Human Presence Observation',
       description:
-        'Raspberry Pi 5 AI Vision flagged human intrusion with cutting tool inside protected Rhizophora apiculata zone (95% confidence).',
+        'Raspberry Pi 5 visual detector logged human activity near Rhizophora apiculata (95% confidence). Logged as observation; confirmed on review by ranger.',
       capture_id: 'cap-105',
       acknowledged: true,
       verification_status: 'Confirmed Threat',
@@ -271,9 +293,9 @@ export function createSeedAlerts(anchorIso = '2026-12-09T11:00:00Z'): IncidentAl
       timestamp: minsAgo(210),
       source: 'RPI5_VISION',
       severity: 'critical',
-      title: 'Mangrove Physical Damage Detected',
+      title: 'Visible Structural Damage Indicator',
       description:
-        'Broken branches and severed prop roots detected by Pi Camera Module 3 (89% confidence).',
+        'Visual indicator of broken branches and severed prop roots flagged by Pi Camera Module 3 (89% confidence).',
       capture_id: 'cap-104',
       acknowledged: true,
       verification_status: 'Confirmed Threat',
@@ -296,9 +318,9 @@ export function createSeedAlerts(anchorIso = '2026-12-09T11:00:00Z'): IncidentAl
       timestamp: minsAgo(360),
       source: 'RPI5_VISION',
       severity: 'warning',
-      title: 'Canopy Defoliation / Leaf Loss',
+      title: 'Visible Canopy Thinning / Leaf Loss Indicator',
       description:
-        'AI canopy segmentation identified leaf loss on peripheral quadrant (84% confidence).',
+        'Visual indicator segmentation flagged leaf loss on peripheral quadrant (84% confidence).',
       capture_id: 'cap-103',
       acknowledged: true,
       verification_status: 'False Positive',
@@ -314,6 +336,40 @@ export function createSeedAlerts(anchorIso = '2026-12-09T11:00:00Z'): IncidentAl
           http_status: 200,
         },
       ],
+    },
+  ];
+}
+
+export function createSeedDeviceStatus(anchorIso = '2026-12-09T11:00:00Z'): StationDeviceStatus {
+  return {
+    device_id: STATION_ID,
+    gateway_type: 'Raspberry Pi 5 Gateway + ESP32 MQTT Node (Mock)',
+    status: 'ONLINE',
+    last_heartbeat_at: anchorIso,
+    offline_threshold_seconds: 120,
+    firmware_mode: 'MOCK_PRESENTATION',
+  };
+}
+
+export function createSeedAuditLogs(anchorIso = '2026-12-09T11:00:00Z'): AuditLogEntry[] {
+  const anchorMs = Date.parse(anchorIso);
+  const minsAgo = (m: number) => new Date(anchorMs - m * 60 * 1000).toISOString();
+  return [
+    {
+      id: 'aud-102',
+      timestamp: minsAgo(90),
+      actor_role: 'PERSONNEL',
+      action: 'VERIFY_CAPTURE',
+      target: 'cap-105',
+      details: 'Marked human presence observation as Confirmed Threat after ranger patrol check.',
+    },
+    {
+      id: 'aud-101',
+      timestamp: minsAgo(350),
+      actor_role: 'PERSONNEL',
+      action: 'VERIFY_CAPTURE',
+      target: 'cap-103',
+      details: 'Marked leaf loss indicator as False Positive (seasonal wind-shed outside plot).',
     },
   ];
 }

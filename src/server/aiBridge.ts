@@ -1,14 +1,23 @@
 import crypto from 'node:crypto';
 import type {
+  ActiveTab,
   AiAnalysisResult,
   AiCapabilities,
   AiProviderStatus,
   AiProviderTarget,
   AlertThresholds,
+  AuditLogEntry,
+  AuthSessionInfo,
+  AuthStatusInfo,
   CalibrationConfig,
   IncidentAlert,
   IngestionPayload,
+  MangroveHealthStatus,
+  RawSensorValues,
+  RegisteredAccountSummary,
   SensorReading,
+  StationDeviceStatus,
+  UserRole,
   VerificationStatus,
   VisionCapture,
 } from '../types/telemetry.ts';
@@ -23,15 +32,34 @@ import {
   getPlainMetricStatus,
   getRecommendedAction,
   getSanctuaryHealthSummary,
+  shouldDebounceAlert,
   validateIngestionPayload,
 } from '../utils/telemetryLogic.ts';
 import {
   createSeedAlerts,
+  createSeedAuditLogs,
+  createSeedDeviceStatus,
   createSeedSensorReadings,
   createSeedVisionCaptures,
   STATION_ID,
   VISION_IMAGE_PATHS,
 } from '../services/seedData.ts';
+
+export interface RegisteredUserRecord {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  passwordHash: string;
+  createdAt: string;
+}
+
+export interface ServerAuthState {
+  users: RegisteredUserRecord[];
+  adminPasscodeHash?: string;
+  rangerPasscodeHash?: string;
+  sessionSecret: string;
+}
 
 export interface ServerTelemetryStore {
   readings: SensorReading[];
@@ -39,12 +67,21 @@ export interface ServerTelemetryStore {
   alerts: IncidentAlert[];
   calibration: CalibrationConfig;
   thresholds: AlertThresholds;
+  auditLogs: AuditLogEntry[];
+  deviceStatus: StationDeviceStatus;
+  seenReadingIds: Set<string>;
+  auth: ServerAuthState;
   lastSyncedAt: string;
 }
 
-export function createInitialServerStore(anchorIso = new Date().toISOString()): ServerTelemetryStore {
+export function createInitialServerStore(
+  anchorIso = new Date().toISOString(),
+  env: Record<string, string | undefined> = process.env
+): ServerTelemetryStore {
+  const readings = createSeedSensorReadings(anchorIso);
+  const envSecret = (env.RHIZOGUARD_SESSION_SECRET ?? '').trim();
   return {
-    readings: createSeedSensorReadings(anchorIso),
+    readings,
     captures: createSeedVisionCaptures(anchorIso),
     alerts: createSeedAlerts(anchorIso),
     calibration: { ...DEFAULT_CALIBRATION },
@@ -53,6 +90,13 @@ export function createInitialServerStore(anchorIso = new Date().toISOString()): 
       salinity_ppt: { ...DEFAULT_THRESHOLDS.salinity_ppt },
       water_temp_c: { ...DEFAULT_THRESHOLDS.water_temp_c },
       water_level_cm: { ...DEFAULT_THRESHOLDS.water_level_cm },
+    },
+    auditLogs: createSeedAuditLogs(anchorIso),
+    deviceStatus: createSeedDeviceStatus(anchorIso),
+    seenReadingIds: new Set(readings.map((r) => r.id)),
+    auth: {
+      users: [],
+      sessionSecret: envSecret || crypto.randomBytes(32).toString('hex'),
     },
     lastSyncedAt: anchorIso,
   };
@@ -86,6 +130,648 @@ export function verifyAgentBearerToken(
   const b = Buffer.from(expected, 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+export function verifyDeviceApiKey(
+  providedKey: string | undefined,
+  expectedKey: string | undefined
+): boolean {
+  const expected = (expectedKey ?? '').trim();
+  if (!expected) return true;
+  const provided = (providedKey ?? '').trim();
+  if (!provided) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+export function validateRolePermission(
+  roleHeader: string | undefined,
+  allowedRoles: UserRole[],
+  defaultWhenUnset: UserRole = 'ADMIN'
+): { allowed: boolean; role: UserRole } {
+  if (roleHeader === undefined || roleHeader.trim() === '') {
+    return {
+      allowed: allowedRoles.includes(defaultWhenUnset),
+      role: defaultWhenUnset,
+    };
+  }
+  const normalized = roleHeader.trim().toUpperCase();
+  const role: UserRole =
+    normalized === 'ADMIN' || normalized === 'PERSONNEL' || normalized === 'VIEWER'
+      ? normalized
+      : 'VIEWER';
+  return {
+    allowed: allowedRoles.includes(role),
+    role,
+  };
+}
+
+export function appendAuditLog(
+  store: ServerTelemetryStore,
+  actorRole: UserRole,
+  action: string,
+  target: string,
+  details: string,
+  actorName?: string,
+  actorUsername?: string
+): AuditLogEntry {
+  const entry: AuditLogEntry = {
+    id: `aud-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    timestamp: new Date().toISOString(),
+    actor_role: actorRole,
+    actor_name: actorName,
+    actor_username: actorUsername,
+    action,
+    target,
+    details,
+  };
+  store.auditLogs = [entry, ...store.auditLogs.slice(0, 119)];
+  return entry;
+}
+
+export function hashPasscode(passcode: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(passcode, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPasscodeHash(passcode: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(passcode, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+export function verifyPasscodeAgainstEnvOrHash(
+  passcode: string,
+  envPasscode: string | undefined,
+  storedHash: string | undefined
+): boolean {
+  const trimmedInput = passcode.trim();
+  if (!trimmedInput) return false;
+  const envSecret = (envPasscode ?? '').trim();
+  if (envSecret.length > 0) {
+    const a = Buffer.from(trimmedInput, 'utf8');
+    const b = Buffer.from(envSecret, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+  if (!storedHash) return false;
+  return verifyPasscodeHash(trimmedInput, storedHash);
+}
+
+export function getAuthStatus(
+  store: ServerTelemetryStore,
+  env: Record<string, string | undefined>
+): AuthStatusInfo {
+  const adminViaEnv = Boolean((env.RHIZOGUARD_ADMIN_PASSCODE ?? '').trim());
+  const rangerViaEnv = Boolean((env.RHIZOGUARD_RANGER_PASSCODE ?? '').trim());
+  const viewerViaEnv = Boolean((env.RHIZOGUARD_VIEWER_PASSCODE ?? '').trim());
+  const hasAdminAccount = store.auth.users.some((u) => u.role === 'ADMIN');
+  const hasRangerAccount = store.auth.users.some((u) => u.role === 'PERSONNEL');
+  return {
+    adminConfigured: adminViaEnv || Boolean(store.auth.adminPasscodeHash) || hasAdminAccount,
+    rangerConfigured: rangerViaEnv || Boolean(store.auth.rangerPasscodeHash) || hasRangerAccount,
+    adminViaEnv,
+    rangerViaEnv,
+    viewerViaEnv,
+    hasAdminAccount,
+    accountCount: store.auth.users.length,
+  };
+}
+
+function getDefaultLandingTabForRole(role: UserRole): ActiveTab {
+  if (role === 'PERSONNEL') return 'alerts';
+  return 'overview';
+}
+
+function getDefaultDisplayNameForRole(role: UserRole): string {
+  if (role === 'ADMIN') return 'System Administrator';
+  if (role === 'PERSONNEL') return 'Bantay Dagat / MENRO Ranger';
+  return 'Sanctuary Guest Viewer';
+}
+
+export function issueSessionToken(
+  role: UserRole,
+  displayName: string,
+  sessionSecret: string,
+  ttlMs = 12 * 60 * 60 * 1000,
+  username?: string
+): AuthSessionInfo {
+  const nowMs = Date.now();
+  const issuedAt = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + ttlMs).toISOString();
+  const landingTab = getDefaultLandingTabForRole(role);
+  const claims = {
+    sub: `${role.toLowerCase()}-${crypto.randomUUID().slice(0, 8)}`,
+    role,
+    displayName,
+    username,
+    landingTab,
+    iat: nowMs,
+    exp: nowMs + ttlMs,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', sessionSecret)
+    .update(payloadB64)
+    .digest('base64url');
+  return {
+    token: `${payloadB64}.${sigB64}`,
+    role,
+    displayName,
+    username,
+    landingTab,
+    issuedAt,
+    expiresAt,
+  };
+}
+
+export function verifySessionToken(
+  authHeader: string | undefined,
+  sessionSecret: string
+): {
+  valid: boolean;
+  role?: UserRole;
+  displayName?: string;
+  username?: string;
+  landingTab?: ActiveTab;
+  expiresAt?: string;
+} {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return { valid: false };
+  }
+  const rawToken = authHeader.slice('Bearer '.length).trim();
+  const parts = rawToken.split('.');
+  if (parts.length !== 2) return { valid: false };
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return { valid: false };
+
+  const expectedSigB64 = crypto
+    .createHmac('sha256', sessionSecret)
+    .update(payloadB64)
+    .digest('base64url');
+  const a = Buffer.from(sigB64, 'utf8');
+  const b = Buffer.from(expectedSigB64, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { valid: false };
+  }
+
+  try {
+    const claims = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      role?: string;
+      displayName?: string;
+      username?: string;
+      landingTab?: ActiveTab;
+      exp?: number;
+    };
+    if (
+      (claims.role !== 'ADMIN' && claims.role !== 'PERSONNEL' && claims.role !== 'VIEWER') ||
+      typeof claims.exp !== 'number' ||
+      Date.now() > claims.exp
+    ) {
+      return { valid: false };
+    }
+    return {
+      valid: true,
+      role: claims.role,
+      displayName:
+        typeof claims.displayName === 'string' && claims.displayName.trim()
+          ? claims.displayName
+          : getDefaultDisplayNameForRole(claims.role),
+      username: typeof claims.username === 'string' ? claims.username : undefined,
+      landingTab: claims.landingTab ?? getDefaultLandingTabForRole(claims.role),
+      expiresAt: new Date(claims.exp).toISOString(),
+    };
+  } catch {
+    return { valid: false };
+  }
+}
+
+export function claimInitialPasscode(
+  store: ServerTelemetryStore,
+  rawBody: unknown,
+  env: Record<string, string | undefined>
+): { ok: boolean; status: number; error?: string; session?: AuthSessionInfo } {
+  if (!rawBody || typeof rawBody !== 'object') {
+    return { ok: false, status: 400, error: 'Invalid setup request body.' };
+  }
+  const b = rawBody as Record<string, unknown>;
+  const role = b.role === 'PERSONNEL' ? 'PERSONNEL' : 'ADMIN';
+  const passcode = typeof b.passcode === 'string' ? b.passcode.trim() : '';
+  const displayName =
+    typeof b.displayName === 'string' && b.displayName.trim()
+      ? b.displayName.trim().slice(0, 60)
+      : getDefaultDisplayNameForRole(role);
+
+  if (passcode.length < 6 || passcode.length > 128) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Passcode must be between 6 and 128 characters.',
+    };
+  }
+
+  if (role === 'ADMIN') {
+    if ((env.RHIZOGUARD_ADMIN_PASSCODE ?? '').trim() || store.auth.adminPasscodeHash) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'Admin passcode is already configured. Sign in with your Admin passcode.',
+      };
+    }
+    store.auth.adminPasscodeHash = hashPasscode(passcode);
+    appendAuditLog(
+      store,
+      'ADMIN',
+      'AUTH_SETUP_ADMIN',
+      STATION_ID,
+      `Claimed initial Admin workspace passcode (${displayName}).`
+    );
+  } else {
+    if ((env.RHIZOGUARD_RANGER_PASSCODE ?? '').trim() || store.auth.rangerPasscodeHash) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'Ranger passcode is already configured. Sign in with your Ranger passcode.',
+      };
+    }
+    store.auth.rangerPasscodeHash = hashPasscode(passcode);
+    appendAuditLog(
+      store,
+      'PERSONNEL',
+      'AUTH_SETUP_RANGER',
+      STATION_ID,
+      `Claimed initial Ranger patrol passcode (${displayName}).`
+    );
+  }
+
+  const session = issueSessionToken(role, displayName, store.auth.sessionSecret);
+  return { ok: true, status: 200, session };
+}
+
+export function updateRangerPasscodeByAdmin(
+  store: ServerTelemetryStore,
+  rawBody: unknown,
+  env: Record<string, string | undefined>
+): { ok: boolean; status: number; error?: string } {
+  if ((env.RHIZOGUARD_RANGER_PASSCODE ?? '').trim()) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'RHIZOGUARD_RANGER_PASSCODE environment secret overrides in-app passcodes.',
+    };
+  }
+  const b = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+  const passcode = typeof b.passcode === 'string' ? b.passcode.trim() : '';
+  if (passcode.length < 6 || passcode.length > 128) {
+    return { ok: false, status: 400, error: 'Ranger passcode must be 6–128 characters.' };
+  }
+  store.auth.rangerPasscodeHash = hashPasscode(passcode);
+  appendAuditLog(
+    store,
+    'ADMIN',
+    'AUTH_UPDATE_RANGER_PASSCODE',
+    STATION_ID,
+    'Updated Bantay Dagat / MENRO Ranger sign-in passcode.'
+  );
+  return { ok: true, status: 200 };
+}
+
+export function authenticateRoleLogin(
+  store: ServerTelemetryStore,
+  rawBody: unknown,
+  env: Record<string, string | undefined>
+): {
+  ok: boolean;
+  status: number;
+  error?: string;
+  setupRequired?: boolean;
+  session?: AuthSessionInfo;
+} {
+  if (!rawBody || typeof rawBody !== 'object') {
+    return { ok: false, status: 400, error: 'Login body must be JSON.' };
+  }
+  const b = rawBody as Record<string, unknown>;
+  const rawRole = typeof b.role === 'string' ? b.role.trim().toUpperCase() : '';
+  if (rawRole !== 'ADMIN' && rawRole !== 'PERSONNEL' && rawRole !== 'VIEWER') {
+    return { ok: false, status: 400, error: 'Role must be ADMIN, PERSONNEL, or VIEWER.' };
+  }
+  const role: UserRole = rawRole;
+  const displayName =
+    typeof b.displayName === 'string' && b.displayName.trim()
+      ? b.displayName.trim().slice(0, 60)
+      : getDefaultDisplayNameForRole(role);
+
+  if (role === 'VIEWER') {
+    const session = issueSessionToken('VIEWER', displayName, store.auth.sessionSecret);
+    appendAuditLog(store, 'VIEWER', 'AUTH_LOGIN', STATION_ID, `Direct Viewer entry (${displayName}).`);
+    return { ok: true, status: 200, session };
+  }
+
+  const passcode = typeof b.passcode === 'string' ? b.passcode : '';
+  const authStatus = getAuthStatus(store, env);
+
+  if (role === 'ADMIN') {
+    if (!authStatus.adminConfigured) {
+      return {
+        ok: false,
+        status: 403,
+        setupRequired: true,
+        error: 'Admin passcode not set yet. Complete first-run Admin setup first.',
+      };
+    }
+    const valid = verifyPasscodeAgainstEnvOrHash(
+      passcode,
+      env.RHIZOGUARD_ADMIN_PASSCODE,
+      store.auth.adminPasscodeHash
+    );
+    if (!valid) {
+      return { ok: false, status: 401, error: 'Invalid Admin passcode.' };
+    }
+    const session = issueSessionToken('ADMIN', displayName, store.auth.sessionSecret);
+    appendAuditLog(store, 'ADMIN', 'AUTH_LOGIN', STATION_ID, `Admin signed in (${displayName}).`);
+    return { ok: true, status: 200, session };
+  }
+
+  // PERSONNEL (Ranger)
+  if (!authStatus.rangerConfigured) {
+    return {
+      ok: false,
+      status: 403,
+      setupRequired: true,
+      error: 'Ranger passcode not set yet. Complete first-run Ranger setup first.',
+    };
+  }
+  const valid = verifyPasscodeAgainstEnvOrHash(
+    passcode,
+    env.RHIZOGUARD_RANGER_PASSCODE,
+    store.auth.rangerPasscodeHash
+  );
+  if (!valid) {
+    return { ok: false, status: 401, error: 'Invalid Ranger passcode.' };
+  }
+  const session = issueSessionToken('PERSONNEL', displayName, store.auth.sessionSecret);
+  appendAuditLog(store, 'PERSONNEL', 'AUTH_LOGIN', STATION_ID, `Ranger signed in (${displayName}).`);
+  return { ok: true, status: 200, session };
+}
+
+function normalizeUsername(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().toLowerCase();
+}
+
+function toSafeAccountSummary(record: RegisteredUserRecord): RegisteredAccountSummary {
+  return {
+    id: record.id,
+    username: record.username,
+    displayName: record.displayName,
+    role: record.role,
+    createdAt: record.createdAt,
+  };
+}
+
+export function listRegisteredAccounts(store: ServerTelemetryStore): RegisteredAccountSummary[] {
+  return store.auth.users.map(toSafeAccountSummary);
+}
+
+export function registerUserAccount(
+  store: ServerTelemetryStore,
+  rawBody: unknown,
+  env: Record<string, string | undefined>,
+  actorRole?: UserRole
+): { ok: boolean; status: number; error?: string; account?: RegisteredAccountSummary } {
+  if (!rawBody || typeof rawBody !== 'object') {
+    return { ok: false, status: 400, error: 'Registration payload must be JSON.' };
+  }
+  const b = rawBody as Record<string, unknown>;
+  const displayName = typeof b.displayName === 'string' ? b.displayName.trim() : '';
+  const username = normalizeUsername(b.username);
+  const password = typeof b.password === 'string' ? b.password : '';
+  const inviteCode = typeof b.inviteCode === 'string' ? b.inviteCode.trim() : '';
+  const rawRole = typeof b.role === 'string' ? b.role.trim().toUpperCase() : 'PERSONNEL';
+  if (rawRole === 'VIEWER') {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Viewer accounts use the Viewer Log In tab directly (enter your name and viewer password).',
+    };
+  }
+  const role: UserRole = rawRole === 'ADMIN' ? 'ADMIN' : 'PERSONNEL';
+
+  if (displayName.length < 2 || displayName.length > 60) {
+    return { ok: false, status: 400, error: 'Full name must be between 2 and 60 characters.' };
+  }
+  if (!/^[a-z0-9._@+-]{3,80}$/.test(username)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Email or username must be 3–80 characters (letters, numbers, ., _, -, +, @).',
+    };
+  }
+  if (password.length < 6 || password.length > 128) {
+    return { ok: false, status: 400, error: 'Password must be between 6 and 128 characters.' };
+  }
+  if (store.auth.users.some((u) => u.username === username)) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'An account with this email or username already exists. Log in instead.',
+    };
+  }
+
+  // Privilege boundary check for ADMIN registration:
+  // Once at least one Admin account is registered (or explicit Station Admin Code is set),
+  // additional Admin self-registrations require either an existing Admin session or the Station Admin Code.
+  const hasExistingAdminAccount = store.auth.users.some((u) => u.role === 'ADMIN');
+  const hasStationAdminLock =
+    hasExistingAdminAccount || Boolean(store.auth.adminPasscodeHash);
+
+  if (role === 'ADMIN' && actorRole !== 'ADMIN' && hasStationAdminLock) {
+    const validCode = verifyPasscodeAgainstEnvOrHash(
+      inviteCode,
+      env.RHIZOGUARD_ADMIN_PASSCODE,
+      store.auth.adminPasscodeHash
+    );
+    if (!validCode) {
+      return {
+        ok: false,
+        status: 403,
+        error:
+          'An Admin already exists. Enter the Station Admin Code or ask an Admin to add your account.',
+      };
+    }
+  }
+
+  const record: RegisteredUserRecord = {
+    id: `usr-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+    username,
+    displayName,
+    role,
+    passwordHash: hashPasscode(password),
+    createdAt: new Date().toISOString(),
+  };
+
+  store.auth.users = [record, ...store.auth.users];
+  appendAuditLog(
+    store,
+    actorRole ?? role,
+    'AUTH_REGISTER',
+    STATION_ID,
+    `Created ${role === 'PERSONNEL' ? 'Ranger' : 'Admin'} account for ${displayName} (${username}).`,
+    displayName,
+    username
+  );
+  return { ok: true, status: 201, account: toSafeAccountSummary(record) };
+}
+
+export function authenticateAccountLogin(
+  store: ServerTelemetryStore,
+  rawBody: unknown
+): { ok: boolean; status: number; error?: string; session?: AuthSessionInfo } {
+  if (!rawBody || typeof rawBody !== 'object') {
+    return { ok: false, status: 400, error: 'Login body must be JSON.' };
+  }
+  const b = rawBody as Record<string, unknown>;
+  const username = normalizeUsername(b.username);
+  const password = typeof b.password === 'string' ? b.password : '';
+
+  if (!username || !password) {
+    return { ok: false, status: 400, error: 'Enter your email or username and password.' };
+  }
+
+  const user = store.auth.users.find((u) => u.username === username);
+  if (!user || !verifyPasscodeHash(password, user.passwordHash)) {
+    return { ok: false, status: 401, error: 'Invalid email/username or password.' };
+  }
+
+  const session = issueSessionToken(
+    user.role,
+    user.displayName,
+    store.auth.sessionSecret,
+    12 * 60 * 60 * 1000,
+    user.username
+  );
+  appendAuditLog(
+    store,
+    user.role,
+    'AUTH_LOGIN',
+    STATION_ID,
+    `${user.role === 'PERSONNEL' ? 'Ranger' : user.role === 'ADMIN' ? 'Admin' : 'User'} logged in: ${user.displayName} (${user.username}).`,
+    user.displayName,
+    user.username
+  );
+  return { ok: true, status: 200, session };
+}
+
+export function authenticateViewerLogin(
+  store: ServerTelemetryStore,
+  rawBody: unknown,
+  env: Record<string, string | undefined>
+): { ok: boolean; status: number; error?: string; session?: AuthSessionInfo } {
+  if (!rawBody || typeof rawBody !== 'object') {
+    return { ok: false, status: 400, error: 'Viewer login payload must be JSON.' };
+  }
+  const b = rawBody as Record<string, unknown>;
+  const displayName = typeof b.displayName === 'string' ? b.displayName.trim() : '';
+  const password = typeof b.password === 'string' ? b.password.trim() : '';
+
+  if (displayName.length < 2 || displayName.length > 60) {
+    return { ok: false, status: 400, error: 'Please enter your name (at least 2 characters).' };
+  }
+  if (!password) {
+    return { ok: false, status: 400, error: 'Please enter the viewer password.' };
+  }
+
+  const expectedViewerPass = (env.RHIZOGUARD_VIEWER_PASSCODE ?? '').trim() || '12345';
+  const a = Buffer.from(password, 'utf8');
+  const bBuf = Buffer.from(expectedViewerPass, 'utf8');
+  if (a.length !== bBuf.length || !crypto.timingSafeEqual(a, bBuf)) {
+    return { ok: false, status: 401, error: 'Incorrect viewer password.' };
+  }
+
+  const session = issueSessionToken('VIEWER', displayName, store.auth.sessionSecret);
+  appendAuditLog(
+    store,
+    'VIEWER',
+    'AUTH_VIEWER_LOGIN',
+    STATION_ID,
+    `Viewer logged in: ${displayName}.`,
+    displayName
+  );
+  return { ok: true, status: 200, session };
+}
+
+export function recordLogoutAudit(
+  store: ServerTelemetryStore,
+  authHeader: string | undefined
+): { ok: boolean; logged: boolean; entry?: AuditLogEntry } {
+  const verified = verifySessionToken(authHeader, store.auth.sessionSecret);
+  if (!verified.valid || !verified.role) {
+    return { ok: true, logged: false };
+  }
+  const roleLabel =
+    verified.role === 'ADMIN'
+      ? 'Admin'
+      : verified.role === 'PERSONNEL'
+        ? 'Ranger'
+        : 'Viewer';
+  const name = verified.displayName || getDefaultDisplayNameForRole(verified.role);
+  const entry = appendAuditLog(
+    store,
+    verified.role,
+    'AUTH_LOGOUT',
+    STATION_ID,
+    `${roleLabel} logged out: ${name}${verified.username ? ` (${verified.username})` : ''}.`,
+    name,
+    verified.username
+  );
+  return { ok: true, logged: true, entry };
+}
+
+export function updateAccountRoleByAdmin(
+  store: ServerTelemetryStore,
+  accountId: string,
+  rawBody: unknown
+): { ok: boolean; status: number; error?: string; account?: RegisteredAccountSummary } {
+  const b = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+  const rawRole = typeof b.role === 'string' ? b.role.trim().toUpperCase() : '';
+  if (rawRole !== 'ADMIN' && rawRole !== 'PERSONNEL' && rawRole !== 'VIEWER') {
+    return { ok: false, status: 400, error: 'Role must be ADMIN, PERSONNEL, or VIEWER.' };
+  }
+  const target = store.auth.users.find((u) => u.id === accountId);
+  if (!target) {
+    return { ok: false, status: 404, error: 'Account not found.' };
+  }
+  if (target.role === 'ADMIN' && rawRole !== 'ADMIN') {
+    const remainingAdmins = store.auth.users.filter((u) => u.role === 'ADMIN' && u.id !== target.id).length;
+    if (remainingAdmins === 0) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'At least one Admin account must remain active.',
+      };
+    }
+  }
+  target.role = rawRole;
+  appendAuditLog(
+    store,
+    'ADMIN',
+    'AUTH_UPDATE_ROLE',
+    STATION_ID,
+    `Updated ${target.displayName} (${target.username}) role to ${rawRole}.`
+  );
+  return { ok: true, status: 200, account: toSafeAccountSummary(target) };
 }
 
 export function getAiCapabilities(env: Record<string, string | undefined>): AiCapabilities {
@@ -203,13 +889,21 @@ export function buildAgentContextPayload(store: ServerTelemetryStore) {
   const latest = store.readings[store.readings.length - 1];
   const latestCapture = store.captures[0];
   const activeAlerts = store.alerts.filter((a) => !a.acknowledged);
-  const summary = getSanctuaryHealthSummary(latest, latestCapture, store.alerts, store.thresholds);
+  const deviceOnline = store.deviceStatus.status === 'ONLINE';
+  const summary = getSanctuaryHealthSummary(
+    latest,
+    latestCapture,
+    store.alerts,
+    store.thresholds,
+    deviceOnline
+  );
 
   return {
     site_name: 'Tawsan Mangrove Forest Ecopark',
     station_id: latest?.station_id ?? STATION_ID,
     species: 'Rhizophora apiculata',
     generated_at: new Date().toISOString(),
+    device_status: store.deviceStatus,
     site_health_summary: summary,
     latest_hydrology: latest
       ? {
@@ -272,11 +966,14 @@ export function buildStructuredDiagnosticPrompt(
     : store.alerts.find((a) => !a.acknowledged);
 
   return [
-    'You are an estuarine mangrove conservation and edge-telemetry specialist assisting Bantay Dagat rangers and LGU MENRO staff monitoring a Rhizophora apiculata restoration site.',
+    'You are an estuarine mangrove conservation and edge-telemetry specialist assisting Bantay Dagat rangers and LGU MENRO staff monitoring Rhizophora apiculata at Tawsan Mangrove Forest Ecopark.',
+    'STRICT DOMAIN RULES:',
+    '- Describe AI vision outputs strictly as "visual indicator" or "visible indicators" — NEVER claim a biological or disease "diagnosis".',
+    '- Human presence is logged strictly as a low-severity observation for ranger review, never an automatic threat or identity claim.',
     'Analyze the live ESP32 water telemetry and Raspberry Pi 5 AI vision sighting below and reply ONLY with valid JSON matching this exact schema:',
     '{',
     '  "summary": "1-2 plain-English sentences for field caretakers",',
-    '  "ecological_diagnosis": "detailed assessment linking mangrove leaves/roots/threats to water conditions",',
+    '  "visual_indicator_summary": "assessment of visible leaf/canopy/root indicators alongside water conditions (no disease diagnosis)",',
     '  "hydrology_correlation": "how pH, brackish salinity (ppt), temperature, and tide depth affect this observation",',
     '  "urgency_level": "normal" | "attention" | "urgent",',
     '  "recommended_actions": ["action 1", "action 2", "action 3"],',
@@ -293,6 +990,7 @@ export function buildStructuredDiagnosticPrompt(
             id: targetCapture.id,
             timestamp: targetCapture.timestamp,
             status: targetCapture.mangrove_status,
+            model_version: targetCapture.model_version ?? 'rhizoguard-vis-v1.0-mock',
             confidence: targetCapture.confidence,
             detections: targetCapture.detections,
             verification_status: targetCapture.verification_status,
@@ -308,7 +1006,7 @@ export function buildStructuredDiagnosticPrompt(
 
 export function parseStructuredAiJson(rawText: string): Partial<{
   summary: string;
-  ecological_diagnosis: string;
+  visual_indicator_summary: string;
   hydrology_correlation: string;
   urgency_level: 'normal' | 'attention' | 'urgent';
   recommended_actions: string[];
@@ -325,10 +1023,15 @@ export function parseStructuredAiJson(rawText: string): Partial<{
       parsed.urgency_level === 'normal'
         ? parsed.urgency_level
         : 'attention';
+    const indicatorText =
+      typeof parsed.visual_indicator_summary === 'string'
+        ? parsed.visual_indicator_summary
+        : typeof parsed.ecological_diagnosis === 'string'
+          ? parsed.ecological_diagnosis
+          : undefined;
     return {
       summary: typeof parsed.summary === 'string' ? parsed.summary : undefined,
-      ecological_diagnosis:
-        typeof parsed.ecological_diagnosis === 'string' ? parsed.ecological_diagnosis : undefined,
+      visual_indicator_summary: indicatorText,
       hydrology_correlation:
         typeof parsed.hydrology_correlation === 'string' ? parsed.hydrology_correlation : undefined,
       urgency_level: urgency,
@@ -377,9 +1080,7 @@ export function buildDeterministicSynthesis(
   ).toFixed(1);
 
   const isCritical = Boolean(
-    targetCapture?.human_detected ||
-      targetCapture?.physical_damage_detected ||
-      targetAlert?.severity === 'critical'
+    targetCapture?.physical_damage_detected || targetAlert?.severity === 'critical'
   );
   const isAttention =
     !isCritical &&
@@ -400,14 +1101,14 @@ export function buildDeterministicSynthesis(
   const summary = isCritical
     ? `Urgent sanctuary check advised: ${statusText} flagged (${targetCapture ? getCertaintyLabel(targetCapture.confidence) : 'active alert'}) while estuary water reads pH ${phVal} and ${salVal} ppt salinity.`
     : isAttention
-      ? `${statusText} observed at ${STATION_ID}; brackish water conditions remain balanced (pH ${phVal}, ${salVal} ppt), pointing to localized foliage or early stress.`
-      : `Rhizophora apiculata sanctuary is healthy: canopy sightings are normal and water quality sits cleanly in the brackish safe zone (pH ${phVal}, ${salVal} ppt).`;
+      ? `${statusText} visual indicator observed at ${STATION_ID}; brackish water conditions remain balanced (pH ${phVal}, ${salVal} ppt), pointing to localized foliage stress or human observation requiring ranger review.`
+      : `Rhizophora apiculata sanctuary is healthy: canopy visual indicators are normal and water quality sits cleanly in the brackish safe zone (pH ${phVal}, ${salVal} ppt).`;
 
-  const ecologicalDiagnosis = targetCapture
-    ? `Raspberry Pi 5 edge vision classified "${statusText}" across ${targetCapture.detections.length} highlighted region(s) (${Math.round(targetCapture.confidence * 100)}% confidence, current LGU status: ${targetCapture.verification_status}).`
+  const visualIndicatorSummary = targetCapture
+    ? `Raspberry Pi 5 edge vision (${targetCapture.model_version ?? 'rhizoguard-vis-v1.0-mock'}) recorded visual indicator "${statusText}" across ${targetCapture.detections.length} highlighted region(s) (${Math.round(targetCapture.confidence * 100)}% confidence, current LGU status: ${targetCapture.verification_status}).`
     : 'No camera sighting selected; assessment reflects latest ESP32 coastal sensor array.';
 
-  const hydrologyCorrelation = `At capture time, water pH measured ${phVal} (healthy 6.5–8.5), brackish salinity ${salVal} ppt (optimal 15–35 ppt for Rhizophora apiculata), temperature ${tempVal} °C, and tide depth ${tideVal} cm.`;
+  const hydrologyCorrelation = `At capture time, water pH measured ${phVal} (healthy ${store.thresholds.ph.min}–${store.thresholds.ph.max}), brackish salinity ${salVal} ppt (optimal ${store.thresholds.salinity_ppt.min}–${store.thresholds.salinity_ppt.max} ppt for Rhizophora apiculata), temperature ${tempVal} °C, and tide depth ${tideVal} cm.`;
 
   const recommendedActions = targetCapture
     ? [
@@ -431,7 +1132,7 @@ export function buildDeterministicSynthesis(
     integration_status: integrationStatus,
     status_note: statusNote,
     summary,
-    ecological_diagnosis: ecologicalDiagnosis,
+    visual_indicator_summary: visualIndicatorSummary,
     hydrology_correlation: hydrologyCorrelation,
     urgency_level: urgencyLevel,
     recommended_actions: recommendedActions,
@@ -513,7 +1214,8 @@ export async function dispatchProviderInference(
         latency_ms: latencyMs,
         integration_status: 'connected',
         summary: parsed?.summary || rawText.slice(0, 280) || fallback.summary,
-        ecological_diagnosis: parsed?.ecological_diagnosis || fallback.ecological_diagnosis,
+        visual_indicator_summary:
+          parsed?.visual_indicator_summary || fallback.visual_indicator_summary,
         hydrology_correlation: parsed?.hydrology_correlation || fallback.hydrology_correlation,
         urgency_level: parsed?.urgency_level || fallback.urgency_level,
         recommended_actions:
@@ -541,7 +1243,7 @@ export async function dispatchProviderInference(
         max_tokens: 900,
         temperature: 0.2,
         system:
-          'You are an estuarine mangrove conservation specialist. Return only valid JSON.',
+          'You are an estuarine mangrove conservation specialist. Return only valid JSON. Never claim disease diagnosis; use visual indicator terminology.',
         messages: [{ role: 'user', content: prompt }],
       }),
     });
@@ -571,7 +1273,8 @@ export async function dispatchProviderInference(
       latency_ms: latencyMs,
       integration_status: 'connected',
       summary: parsed?.summary || rawText.slice(0, 280) || fallback.summary,
-      ecological_diagnosis: parsed?.ecological_diagnosis || fallback.ecological_diagnosis,
+      visual_indicator_summary:
+        parsed?.visual_indicator_summary || fallback.visual_indicator_summary,
       hydrology_correlation: parsed?.hydrology_correlation || fallback.hydrology_correlation,
       urgency_level: parsed?.urgency_level || fallback.urgency_level,
       recommended_actions:
@@ -724,7 +1427,7 @@ export function buildOpenApiSpec(serverOrigin: string) {
       '/api/ai/analyze': {
         post: {
           operationId: 'analyzeMangroveSite',
-          summary: 'Run GPT Astra or Claude Opus 5.5 ecological correlation & diagnosis',
+          summary: 'Run GPT Astra or Claude Opus 5.5 hydrology correlation & visual indicator review',
           requestBody: {
             required: false,
             content: {
@@ -788,8 +1491,9 @@ export function ingestServerPacket(
   }
   const payload = validation.payload;
   const calibrated = applyCalibration(payload.esp32_sensors, store.calibration);
+  const readingId = `srv-rd-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
   const reading: SensorReading = {
-    id: `srv-rd-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    id: readingId,
     station_id: payload.station_id,
     timestamp: payload.timestamp,
     connection_type: payload.connection_type,
@@ -798,11 +1502,29 @@ export function ingestServerPacket(
     calibrated,
     calibration_applied: { ...store.calibration },
   };
+  store.seenReadingIds.add(readingId);
   store.readings = [...store.readings.slice(-95), reading];
+
+  store.deviceStatus = {
+    ...store.deviceStatus,
+    device_id: payload.station_id,
+    status: 'ONLINE',
+    last_heartbeat_at: payload.timestamp,
+  };
 
   const newAlerts: IncidentAlert[] = [];
   const violations = evaluateSensorThresholds(calibrated, store.thresholds);
   for (const v of violations) {
+    if (
+      shouldDebounceAlert(
+        [...newAlerts, ...store.alerts],
+        { metric_key: v.metric_key, source: 'ESP32_HYDROLOGY', title: v.title },
+        payload.timestamp,
+        10
+      )
+    ) {
+      continue;
+    }
     newAlerts.push({
       id: `srv-alt-${Date.now()}-${v.metric_key}`,
       station_id: payload.station_id,
@@ -841,6 +1563,7 @@ export function ingestServerPacket(
       event_type: v.event_type,
       mangrove_status: v.mangrove_status,
       confidence: v.confidence,
+      model_version: 'rhizoguard-vis-v1.0-mock',
       human_detected: v.human_detected,
       physical_damage_detected: v.physical_damage_detected,
       detections: v.detections,
@@ -851,7 +1574,15 @@ export function ingestServerPacket(
     store.captures = [capture, ...store.captures.slice(0, 59)];
 
     const threatEval = evaluateVisionThreat(v);
-    if (threatEval.shouldAlert) {
+    if (
+      threatEval.shouldAlert &&
+      !shouldDebounceAlert(
+        [...newAlerts, ...store.alerts],
+        { source: 'RPI5_VISION', title: threatEval.title },
+        payload.timestamp,
+        10
+      )
+    ) {
       newAlerts.push({
         id: `srv-alt-${Date.now()}-vision`,
         station_id: payload.station_id,
@@ -874,6 +1605,428 @@ export function ingestServerPacket(
   store.lastSyncedAt = new Date().toISOString();
 
   return { ok: true, reading, capture, newAlerts };
+}
+
+/**
+ * Phase 2 Raspberry Pi 5 Gateway Batch Readings Ingestion (idempotent by reading id)
+ */
+export function ingestBatchReadings(
+  store: ServerTelemetryStore,
+  rawBody: unknown
+): {
+  ok: boolean;
+  error?: string;
+  ingestedCount: number;
+  deduplicatedCount: number;
+  flaggedFaults: number;
+  readings: SensorReading[];
+  newAlerts: IncidentAlert[];
+} {
+  if (!rawBody || typeof rawBody !== 'object') {
+    return {
+      ok: false,
+      error: 'Body must be a JSON object.',
+      ingestedCount: 0,
+      deduplicatedCount: 0,
+      flaggedFaults: 0,
+      readings: [],
+      newAlerts: [],
+    };
+  }
+  const obj = rawBody as Record<string, unknown>;
+  const stationId =
+    typeof obj.station_id === 'string' && obj.station_id.trim()
+      ? obj.station_id.trim()
+      : STATION_ID;
+  const items = Array.isArray(obj.readings) ? obj.readings : [obj];
+  if (items.length === 0) {
+    return {
+      ok: false,
+      error: 'No readings provided in batch.',
+      ingestedCount: 0,
+      deduplicatedCount: 0,
+      flaggedFaults: 0,
+      readings: [],
+      newAlerts: [],
+    };
+  }
+
+  const ingested: SensorReading[] = [];
+  const newAlerts: IncidentAlert[] = [];
+  let deduplicatedCount = 0;
+  let flaggedFaults = 0;
+
+  for (const item of items.slice(0, 100)) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    const id =
+      typeof row.id === 'string' && row.id.trim()
+        ? row.id.trim()
+        : `gw-rd-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+
+    if (store.seenReadingIds.has(id)) {
+      deduplicatedCount += 1;
+      continue;
+    }
+
+    const timestamp =
+      typeof row.timestamp === 'string' && !Number.isNaN(Date.parse(row.timestamp))
+        ? row.timestamp
+        : new Date().toISOString();
+    const sensors = (row.esp32_sensors && typeof row.esp32_sensors === 'object'
+      ? row.esp32_sensors
+      : row) as Record<string, unknown>;
+
+    const raw: RawSensorValues = {
+      ph: Number(sensors.ph),
+      ec_ms_cm: Number(sensors.ec_ms_cm ?? 38.4),
+      salinity_ppt: Number(sensors.salinity_ppt),
+      water_temp_c: Number(sensors.water_temp_c),
+      water_level_cm: Number(sensors.water_level_cm),
+    };
+
+    if (
+      !Number.isFinite(raw.ph) ||
+      !Number.isFinite(raw.salinity_ppt) ||
+      !Number.isFinite(raw.water_temp_c) ||
+      !Number.isFinite(raw.water_level_cm)
+    ) {
+      flaggedFaults += 1;
+      continue;
+    }
+
+    // Detect physically implausible probe values (open-circuit / sensor fault)
+    const isSensorFault =
+      raw.ph < 0 ||
+      raw.ph > 14 ||
+      raw.salinity_ppt < 0 ||
+      raw.salinity_ppt > 70 ||
+      raw.water_temp_c < -5 ||
+      raw.water_temp_c > 60 ||
+      raw.water_level_cm < 0 ||
+      raw.water_level_cm > 500;
+
+    if (isSensorFault) {
+      flaggedFaults += 1;
+      store.seenReadingIds.add(id);
+      if (
+        !shouldDebounceAlert(
+          [...newAlerts, ...store.alerts],
+          { source: 'ESP32_HYDROLOGY', title: 'Sensor Probe Fault Detected' },
+          timestamp,
+          10
+        )
+      ) {
+        newAlerts.push({
+          id: `gw-fault-${Date.now()}-${flaggedFaults}`,
+          station_id: stationId,
+          timestamp,
+          source: 'ESP32_HYDROLOGY',
+          severity: 'warning',
+          title: 'Sensor Probe Fault Detected',
+          description: `Gateway buffered reading ${id} contained out-of-physics value (pH ${raw.ph}, sal ${raw.salinity_ppt}, temp ${raw.water_temp_c}) and was quarantined.`,
+          acknowledged: false,
+          verification_status: 'Unverified',
+          notifications: [],
+        });
+      }
+      continue;
+    }
+
+    const calibrated = applyCalibration(raw, store.calibration);
+    const reading: SensorReading = {
+      id,
+      station_id: stationId,
+      timestamp,
+      connection_type: row.connection_type === 'WIFI' ? 'WIFI' : '4G_LTE_SIM7600',
+      power: {
+        battery_voltage: Number((row.power as Record<string, unknown> | undefined)?.battery_voltage ?? 12.6),
+        battery_percent: Number((row.power as Record<string, unknown> | undefined)?.battery_percent ?? 88),
+        solar_charging: Boolean((row.power as Record<string, unknown> | undefined)?.solar_charging ?? true),
+      },
+      raw,
+      calibrated,
+      calibration_applied: { ...store.calibration },
+    };
+
+    store.seenReadingIds.add(id);
+    store.readings = [...store.readings.slice(-95), reading];
+    ingested.push(reading);
+
+    for (const v of evaluateSensorThresholds(calibrated, store.thresholds)) {
+      if (
+        shouldDebounceAlert(
+          [...newAlerts, ...store.alerts],
+          { metric_key: v.metric_key, source: 'ESP32_HYDROLOGY', title: v.title },
+          timestamp,
+          10
+        )
+      ) {
+        continue;
+      }
+      newAlerts.push({
+        id: `gw-alt-${Date.now()}-${v.metric_key}`,
+        station_id: stationId,
+        timestamp,
+        source: 'ESP32_HYDROLOGY',
+        severity: v.severity,
+        title: v.title,
+        description: v.description,
+        metric_key: v.metric_key,
+        metric_value: v.metric_value,
+        threshold_summary: v.threshold_summary,
+        acknowledged: false,
+        verification_status: 'Unverified',
+        notifications: [],
+      });
+    }
+  }
+
+  if (newAlerts.length > 0) {
+    store.alerts = [...newAlerts, ...store.alerts.slice(0, 99)];
+  }
+  store.deviceStatus = {
+    ...store.deviceStatus,
+    device_id: stationId,
+    status: 'ONLINE',
+    last_heartbeat_at: new Date().toISOString(),
+  };
+  store.lastSyncedAt = new Date().toISOString();
+
+  return {
+    ok: true,
+    ingestedCount: ingested.length,
+    deduplicatedCount,
+    flaggedFaults,
+    readings: ingested,
+    newAlerts,
+  };
+}
+
+export function registerCaptureStub(
+  store: ServerTelemetryStore,
+  rawBody: unknown
+): { ok: boolean; error?: string; capture?: VisionCapture } {
+  if (!rawBody || typeof rawBody !== 'object') {
+    return { ok: false, error: 'Invalid capture payload.' };
+  }
+  const b = rawBody as Record<string, unknown>;
+  const status = (typeof b.mangrove_status === 'string'
+    ? b.mangrove_status
+    : 'HEALTHY') as MangroveHealthStatus;
+  const latestReading = store.readings[store.readings.length - 1];
+  const capture: VisionCapture = {
+    id: typeof b.id === 'string' && b.id.trim() ? b.id.trim() : `gw-cap-${Date.now()}`,
+    station_id: typeof b.station_id === 'string' && b.station_id ? b.station_id : STATION_ID,
+    timestamp:
+      typeof b.timestamp === 'string' && !Number.isNaN(Date.parse(b.timestamp))
+        ? b.timestamp
+        : new Date().toISOString(),
+    event_type: typeof b.event_type === 'string' ? b.event_type : 'SCHEDULED_HEALTH_CHECK',
+    mangrove_status: status,
+    confidence: Number(b.confidence ?? 0.9),
+    model_version:
+      typeof b.model_version === 'string' ? b.model_version : 'rhizoguard-vis-v1.0-mock',
+    human_detected: Boolean(b.human_detected),
+    physical_damage_detected: Boolean(b.physical_damage_detected),
+    detections: Array.isArray(b.detections) ? b.detections : [],
+    image_url:
+      typeof b.image_url === 'string' && b.image_url.trim()
+        ? b.image_url
+        : VISION_IMAGE_PATHS.HEALTHY,
+    verification_status: 'Unverified',
+    sensor_snapshot: latestReading?.calibrated ?? {
+      ph: 7.4,
+      ec_ms_cm: 38.4,
+      salinity_ppt: 24.5,
+      water_temp_c: 28.0,
+      water_level_cm: 70.0,
+    },
+  };
+  store.captures = [capture, ...store.captures.filter((c) => c.id !== capture.id).slice(0, 59)];
+  store.lastSyncedAt = new Date().toISOString();
+  return { ok: true, capture };
+}
+
+export function recordAiAssessment(
+  store: ServerTelemetryStore,
+  rawBody: unknown
+): { ok: boolean; error?: string; capture?: VisionCapture } {
+  if (!rawBody || typeof rawBody !== 'object') {
+    return { ok: false, error: 'Invalid assessment payload.' };
+  }
+  const b = rawBody as Record<string, unknown>;
+  const captureId = typeof b.capture_id === 'string' ? b.capture_id : '';
+  const target = store.captures.find((c) => c.id === captureId);
+  if (!target) {
+    return { ok: false, error: `Capture ${captureId} not found.` };
+  }
+  if (typeof b.model_version === 'string') target.model_version = b.model_version;
+  if (typeof b.discoloration_score === 'number') target.discoloration_score = b.discoloration_score;
+  if (typeof b.leaf_count === 'number') target.leaf_count = b.leaf_count;
+  if (typeof b.canopy_coverage_pct === 'number') target.canopy_coverage_pct = b.canopy_coverage_pct;
+  if (typeof b.confidence === 'number') target.confidence = b.confidence;
+  store.lastSyncedAt = new Date().toISOString();
+  return { ok: true, capture: target };
+}
+
+export function recordDetections(
+  store: ServerTelemetryStore,
+  rawBody: unknown
+): { ok: boolean; error?: string; capture?: VisionCapture; alert?: IncidentAlert } {
+  if (!rawBody || typeof rawBody !== 'object') {
+    return { ok: false, error: 'Invalid detection payload.' };
+  }
+  const b = rawBody as Record<string, unknown>;
+  const captureId = typeof b.capture_id === 'string' ? b.capture_id : '';
+  const target = store.captures.find((c) => c.id === captureId);
+  if (!target) {
+    return { ok: false, error: `Capture ${captureId} not found.` };
+  }
+  if (Array.isArray(b.detections)) {
+    target.detections = b.detections;
+  }
+  if (typeof b.mangrove_status === 'string') {
+    target.mangrove_status = b.mangrove_status as MangroveHealthStatus;
+  }
+  if (typeof b.human_detected === 'boolean') target.human_detected = b.human_detected;
+  if (typeof b.physical_damage_detected === 'boolean') {
+    target.physical_damage_detected = b.physical_damage_detected;
+  }
+  if (typeof b.confidence === 'number') target.confidence = b.confidence;
+
+  const evalRes = evaluateVisionThreat(target);
+  let createdAlert: IncidentAlert | undefined;
+  if (
+    evalRes.shouldAlert &&
+    !shouldDebounceAlert(
+      store.alerts,
+      { source: 'RPI5_VISION', title: evalRes.title },
+      target.timestamp,
+      10
+    )
+  ) {
+    createdAlert = {
+      id: `gw-vis-alt-${Date.now()}`,
+      station_id: target.station_id,
+      timestamp: target.timestamp,
+      source: 'RPI5_VISION',
+      severity: evalRes.severity,
+      title: evalRes.title,
+      description: evalRes.description,
+      capture_id: target.id,
+      acknowledged: false,
+      verification_status: 'Unverified',
+      notifications: [],
+    };
+    store.alerts = [createdAlert, ...store.alerts.slice(0, 99)];
+  }
+  store.lastSyncedAt = new Date().toISOString();
+  return { ok: true, capture: target, alert: createdAlert };
+}
+
+export function processHeartbeat(
+  store: ServerTelemetryStore,
+  rawBody: unknown
+): { ok: boolean; deviceStatus: StationDeviceStatus } {
+  const b = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+  const now = new Date().toISOString();
+  store.deviceStatus = {
+    ...store.deviceStatus,
+    device_id: typeof b.device_id === 'string' && b.device_id ? b.device_id : store.deviceStatus.device_id,
+    status: 'ONLINE',
+    last_heartbeat_at: now,
+    firmware_mode:
+      b.firmware_mode === 'GATEWAY_READY' ? 'GATEWAY_READY' : store.deviceStatus.firmware_mode,
+  };
+  store.alerts = store.alerts.map((a) =>
+    a.source === 'DEVICE_HEARTBEAT' && !a.acknowledged
+      ? { ...a, acknowledged: true, verification_status: 'Resolved' }
+      : a
+  );
+  store.lastSyncedAt = now;
+  return { ok: true, deviceStatus: store.deviceStatus };
+}
+
+export function markDeviceOffline(
+  store: ServerTelemetryStore,
+  actorRole: UserRole,
+  reason = 'Missed scheduled Raspberry Pi 5 gateway heartbeat'
+): { ok: boolean; deviceStatus: StationDeviceStatus; alert?: IncidentAlert } {
+  const now = new Date().toISOString();
+  store.deviceStatus = {
+    ...store.deviceStatus,
+    status: 'OFFLINE',
+  };
+  let alert: IncidentAlert | undefined;
+  if (
+    !shouldDebounceAlert(
+      store.alerts,
+      { source: 'DEVICE_HEARTBEAT', title: 'Station Offline — Missed Gateway Heartbeat' },
+      now,
+      10
+    )
+  ) {
+    alert = {
+      id: `alt-offline-${Date.now()}`,
+      station_id: store.deviceStatus.device_id,
+      timestamp: now,
+      source: 'DEVICE_HEARTBEAT',
+      severity: 'critical',
+      title: 'Station Offline — Missed Gateway Heartbeat',
+      description: `${reason}. Raspberry Pi 5 offline SQLite buffer will replay queued ESP32 readings when connectivity returns.`,
+      acknowledged: false,
+      verification_status: 'Unverified',
+      notifications: [],
+    };
+    store.alerts = [alert, ...store.alerts.slice(0, 99)];
+  }
+  appendAuditLog(store, actorRole, 'DEVICE_OFFLINE_DETECTED', store.deviceStatus.device_id, reason);
+  store.lastSyncedAt = now;
+  return { ok: true, deviceStatus: store.deviceStatus, alert };
+}
+
+export function updateThresholdsWithAudit(
+  store: ServerTelemetryStore,
+  actorRole: UserRole,
+  rawThresholds: unknown
+): { ok: boolean; error?: string; thresholds?: AlertThresholds } {
+  if (!rawThresholds || typeof rawThresholds !== 'object') {
+    return { ok: false, error: 'Invalid thresholds payload.' };
+  }
+  const t = rawThresholds as AlertThresholds;
+  const keys: Array<keyof AlertThresholds> = ['ph', 'salinity_ppt', 'water_temp_c', 'water_level_cm'];
+  for (const key of keys) {
+    const item = t[key];
+    if (
+      !item ||
+      !Number.isFinite(item.min) ||
+      !Number.isFinite(item.max) ||
+      item.min >= item.max ||
+      typeof item.source !== 'string' ||
+      item.source.trim().length < 3
+    ) {
+      return {
+        ok: false,
+        error: `Threshold ${key} requires min < max and a non-empty literature/expert source reference.`,
+      };
+    }
+  }
+  store.thresholds = {
+    ph: { ...t.ph, updated_by: actorRole },
+    salinity_ppt: { ...t.salinity_ppt, updated_by: actorRole },
+    water_temp_c: { ...t.water_temp_c, updated_by: actorRole },
+    water_level_cm: { ...t.water_level_cm, updated_by: actorRole },
+  };
+  appendAuditLog(
+    store,
+    actorRole,
+    'UPDATE_THRESHOLDS',
+    STATION_ID,
+    `Updated mangrove telemetry thresholds with literature references.`
+  );
+  store.lastSyncedAt = new Date().toISOString();
+  return { ok: true, thresholds: store.thresholds };
 }
 
 export function handleMcpJsonRpc(
@@ -1216,3 +2369,248 @@ export function handleMcpJsonRpc(
     },
   };
 }
+
+const ALLOWED_ASSET_IMAGES = new Set<string>([
+  '/src/assets/images/mangrove_healthy_canopy_1796843616248.jpg',
+  '/src/assets/images/mangrove_leaf_discoloration_1796843616295.jpg',
+  '/src/assets/images/mangrove_human_intrusion_1796843617460.jpg',
+  '/src/assets/images/mangrove_physical_damage_1796843616204.jpg',
+  '/src/assets/images/mangrove_leaf_loss_1796843617040.jpg',
+]);
+
+export function sanitizeUploadedImageSource(rawUrl: unknown): {
+  valid: boolean;
+  imageUrl?: string;
+  error?: string;
+} {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return { valid: false, error: 'Please attach or select a Rhizophora apiculata photo.' };
+  }
+  const trimmed = rawUrl.trim();
+  if (ALLOWED_ASSET_IMAGES.has(trimmed)) {
+    return { valid: true, imageUrl: trimmed };
+  }
+  // Strictly allow raster data URLs (jpeg/png/webp) — block SVG, HTML, or arbitrary external URLs
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    if (trimmed.length > 1_900_000) {
+      return {
+        valid: false,
+        error: 'Uploaded image is too large (max ~1.4 MB after compression). Please upload a smaller image.',
+      };
+    }
+    return { valid: true, imageUrl: trimmed };
+  }
+  return {
+    valid: false,
+    error: 'Only JPEG, PNG, or WebP photos are supported.',
+  };
+}
+
+function buildRehabilitationCareTips(
+  status: MangroveHealthStatus,
+  notes: string,
+  ph: number,
+  salinity: number,
+  tempC: number,
+  tideCm: number
+): string[] {
+  const tips: string[] = [];
+  if (status === 'LEAF_DISCOLORATION') {
+    tips.push(
+      'Flush localized tidal pools around the seedling root zone if freshwater drainage appears blocked to prevent salt buildup on foliage.'
+    );
+    tips.push(
+      'Remove heavily necrotic leaves cleanly above the node and inspect undersides for scale insects or fungal spots; avoid chemical sprays in the estuary.'
+    );
+    tips.push(
+      'Check sediment aeration around lenticels on prop roots—gently clear compacted plastic litter or algal mats trapping stagnant water.'
+    );
+  } else if (status === 'LEAF_LOSS') {
+    tips.push(
+      'Check tidal elevation and wave exposure: install a biodegradable bamboo wave-break stake if strong currents are stripping young shoots.'
+    );
+    tips.push(
+      'Inspect stilt roots and mud substrate for buried rope, drifting debris, or burrowing crab grazing around the bark collar.'
+    );
+    tips.push(
+      'If >40% defoliation persists over 7 days, stake a healthy replacement propagule nearby from the Tawsan nursery.'
+    );
+  } else if (status === 'PHYSICAL_DAMAGE') {
+    tips.push(
+      'Cleanly trim splintered branch tips below the tear using sanitized pruners so rot does not spread down into the main stem.'
+    );
+    tips.push(
+      'Brace tilted saplings with soft natural twine tied loosely in a figure-8 to a bamboo support pole set deep in firm mud.'
+    );
+    tips.push(
+      'Install temporary perimeter markers or rope fencing to keep boats and foot traffic clear of regenerating prop roots.'
+    );
+  } else {
+    tips.push(
+      'Monitor canopy recovery weekly at low tide and clear trapped flotsam around root pneumatophores and lenticels.'
+    );
+    tips.push(
+      'Compare new leaf flush in 5–7 days while checking nearby brackish water inflow remains clear.'
+    );
+  }
+
+  if (salinity > 35 || salinity < 12) {
+    tips.push(
+      `Salinity is currently ${salinity.toFixed(1)} ppt (outside ideal 15–35 ppt brackish zone): check tidal creek culverts to restore balanced saltwater/freshwater exchange.`
+    );
+  } else if (ph < 6.5 || ph > 8.5) {
+    tips.push(
+      `Water pH is ${ph.toFixed(2)} (outside 6.5–8.5 normal zone): check nearby upland runoff channels for acidic or turbid discharge.`
+    );
+  } else {
+    tips.push(
+      `Live water parameters are favorable (pH ${ph.toFixed(2)}, ${salinity.toFixed(1)} ppt salinity, ${tempC.toFixed(1)} °C, ${tideCm.toFixed(1)} cm tide)—focus physical root & canopy care while tidal hydrology aids recovery.`
+    );
+  }
+
+  if (notes.trim()) {
+    tips.push(`Field observation logged ("${notes.trim().slice(0, 120)}"): re-photograph this tree in 7 days to track new shoot recovery.`);
+  }
+  return tips;
+}
+
+export async function registerUploadedPlantCapture(
+  store: ServerTelemetryStore,
+  rawBody: unknown,
+  actorRole: UserRole,
+  actorName: string,
+  env: Record<string, string | undefined>
+): Promise<{
+  ok: boolean;
+  status: number;
+  error?: string;
+  capture?: VisionCapture;
+  aiAnalysis?: AiAnalysisResult;
+}> {
+  if (!rawBody || typeof rawBody !== 'object') {
+    return { ok: false, status: 400, error: 'Upload payload must be JSON.' };
+  }
+  const b = rawBody as Record<string, unknown>;
+  const imgCheck = sanitizeUploadedImageSource(b.imageDataUrl ?? b.image_url);
+  if (!imgCheck.valid || !imgCheck.imageUrl) {
+    return { ok: false, status: 400, error: imgCheck.error };
+  }
+
+  const plantCondition = b.plantCondition === 'UNHEALTHY' ? 'UNHEALTHY' : 'HEALTHY';
+  const rawStatus = typeof b.mangroveStatus === 'string' ? b.mangroveStatus.trim().toUpperCase() : '';
+  const mangroveStatus: MangroveHealthStatus =
+    plantCondition === 'HEALTHY'
+      ? 'HEALTHY'
+      : rawStatus === 'LEAF_LOSS' || rawStatus === 'PHYSICAL_DAMAGE' || rawStatus === 'CANOPY_CHANGE'
+        ? (rawStatus as MangroveHealthStatus)
+        : 'LEAF_DISCOLORATION';
+
+  const notes = typeof b.notes === 'string' ? b.notes.trim().slice(0, 400) : '';
+  const provider: AiProviderTarget =
+    b.provider === 'claude-opus-5.5' || b.provider === 'gpt-astra' ? b.provider : 'auto';
+
+  const latestReading = store.readings[store.readings.length - 1];
+  const snapshot: RawSensorValues = latestReading
+    ? { ...latestReading.calibrated }
+    : {
+        ph: 7.4,
+        ec_ms_cm: 36.2,
+        salinity_ppt: 22.8,
+        water_temp_c: 28.0,
+        water_level_cm: 68.0,
+      };
+
+  const nowIso = new Date().toISOString();
+  const captureId = `upl-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+  const isPhysicalDamage = mangroveStatus === 'PHYSICAL_DAMAGE';
+
+  const capture: VisionCapture = {
+    id: captureId,
+    station_id: STATION_ID,
+    timestamp: nowIso,
+    event_type:
+      plantCondition === 'HEALTHY' ? 'FIELD_UPLOAD_HEALTHY' : `FIELD_UPLOAD_${mangroveStatus}`,
+    mangrove_status: mangroveStatus,
+    confidence: 1.0,
+    model_version:
+      plantCondition === 'HEALTHY' ? 'field-caretaker-upload' : 'field-upload+ai-care-advisor',
+    human_detected: false,
+    physical_damage_detected: isPhysicalDamage,
+    detections: [
+      {
+        label:
+          plantCondition === 'HEALTHY'
+            ? 'healthy_rhizophora_upload'
+            : mangroveStatus.toLowerCase(),
+        confidence: 1.0,
+        bbox: [70, 55, 570, 425],
+      },
+    ],
+    image_url: imgCheck.imageUrl,
+    verification_status: plantCondition === 'HEALTHY' ? 'Resolved' : 'Unverified',
+    verification_notes: notes || undefined,
+    sensor_snapshot: snapshot,
+    uploaded_by_role: actorRole,
+    uploaded_by_name: actorName,
+    plant_condition: plantCondition,
+    upload_notes: notes || undefined,
+  };
+
+  store.captures = [capture, ...store.captures.slice(0, 59)];
+
+  let aiAnalysis: AiAnalysisResult | undefined;
+  if (plantCondition === 'UNHEALTHY') {
+    const question = [
+      `A ${actorRole === 'ADMIN' ? 'Site Admin' : 'Bantay Dagat Ranger'} (${actorName}) uploaded a photo of an UNHEALTHY Rhizophora apiculata mangrove (${formatHealthStatusLabel(mangroveStatus)}).`,
+      notes ? `Field observation note: "${notes}".` : '',
+      'Give clear, practical, step-by-step ecological care tips and rehabilitation actions to save this mangrove plant and restore healthy foliage, using visual indicator language (not medical disease diagnosis).',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    aiAnalysis = await dispatchProviderInference(
+      store,
+      {
+        provider,
+        captureId,
+        question,
+      },
+      env
+    );
+
+    // Enrich with tailored plant-rescue checklist when running built-in deterministic synthesis
+    if (aiAnalysis.mode === 'preview_synthesis') {
+      aiAnalysis = {
+        ...aiAnalysis,
+        summary: `Recovery Care Plan for Unhealthy Rhizophora apiculata (${formatHealthStatusLabel(mangroveStatus)}): immediate gentle root-zone clearing, stress pruning, and 7-day tidal monitoring can help stabilize and save this mangrove.`,
+        recommended_actions: buildRehabilitationCareTips(
+          mangroveStatus,
+          notes,
+          snapshot.ph,
+          snapshot.salinity_ppt,
+          snapshot.water_temp_c,
+          snapshot.water_level_cm
+        ),
+      };
+    }
+
+    capture.ai_care_tips = aiAnalysis;
+  }
+
+  appendAuditLog(
+    store,
+    actorRole,
+    'UPLOAD_PLANT_PHOTO',
+    captureId,
+    `${actorRole === 'ADMIN' ? 'Admin' : 'Ranger'} (${actorName}) uploaded a ${plantCondition === 'HEALTHY' ? 'Healthy Rhizophora (shared to Viewers)' : `Unhealthy Rhizophora (${formatHealthStatusLabel(mangroveStatus)} — AI care tips generated)`}.`,
+    actorName
+  );
+
+  return {
+    ok: true,
+    status: 201,
+    capture,
+    aiAnalysis,
+  };
+}
+

@@ -13,13 +13,16 @@ import {
 } from 'lucide-react';
 import type { DashboardViewMode } from '../services/dataService';
 import type {
+  AuditLogEntry,
   IncidentAlert,
   SensorReading,
+  UserRole,
   VisionCapture,
 } from '../types/telemetry';
 import {
   computeThesisMetrics,
   formatFullTimestamp,
+  formatManilaDateTime,
   generateTelemetryCsv,
 } from '../utils/telemetryLogic';
 
@@ -27,7 +30,9 @@ interface AlertsLogViewProps {
   readings: SensorReading[];
   captures: VisionCapture[];
   alerts: IncidentAlert[];
+  auditLogs: AuditLogEntry[];
   viewMode: DashboardViewMode;
+  userRole: UserRole;
   onAcknowledgeAlert: (alertId: string) => void;
   onDispatchNotification: (alertId: string) => void;
   onMarkNotificationAcknowledged: (alertId: string, notificationId: string) => void;
@@ -39,17 +44,35 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
   readings,
   captures,
   alerts,
+  auditLogs,
   viewMode,
+  userRole,
   onAcknowledgeAlert,
   onDispatchNotification,
   onMarkNotificationAcknowledged,
   onInspectCapture,
   onNotifyToast,
 }) => {
-  const [severityFilter, setSeverityFilter] = useState<'ALL' | 'critical' | 'warning'>('ALL');
+  const [severityFilter, setSeverityFilter] = useState<'ALL' | 'critical' | 'warning' | 'observation'>('ALL');
+  const [auditTab, setAuditTab] = useState<'ALL' | 'AUTH' | 'OPS'>('ALL');
   const [showPrintSummary, setShowPrintSummary] = useState(false);
 
+  const isAdmin = userRole === 'ADMIN';
   const isEngineer = viewMode === 'engineer';
+  const canReview = userRole === 'ADMIN' || userRole === 'PERSONNEL';
+
+  const visibleAuditLogs = useMemo(() => {
+    const AUTH_SET = new Set(['AUTH_LOGIN', 'AUTH_VIEWER_LOGIN', 'AUTH_REGISTER', 'AUTH_LOGOUT']);
+    return auditLogs
+      .filter((entry) => {
+        // Keep Log In / Log Out session history restricted to Admins
+        if (!isAdmin && AUTH_SET.has(entry.action)) return false;
+        if (isAdmin && auditTab === 'AUTH') return AUTH_SET.has(entry.action);
+        if (isAdmin && auditTab === 'OPS') return !AUTH_SET.has(entry.action);
+        return true;
+      })
+      .slice(0, isAdmin ? 30 : 12);
+  }, [auditLogs, isAdmin, auditTab]);
 
   const thesisMetrics = useMemo(
     () => computeThesisMetrics(readings, captures, alerts),
@@ -62,6 +85,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
   }, [alerts, severityFilter]);
 
   const handleExportCsv = () => {
+    if (!isAdmin) return;
     const csv = generateTelemetryCsv(readings, captures, alerts);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -84,25 +108,34 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
       {/* Header & One-Click Export Actions */}
       <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4 no-print">
         <div>
+          <span className="inline-flex items-center rounded-full bg-emerald-600/15 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 mb-1.5">
+            {isAdmin ? 'Admin Command · Incident & Thesis Log' : 'Ranger Patrol Queue'}
+          </span>
           <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">
-            {isEngineer ? 'Alerts, LGU Notifications & Thesis Evaluation Log' : 'Alerts & Reports'}
+            {isAdmin && isEngineer
+              ? 'Alerts, LGU Notifications & Thesis Evaluation Log'
+              : userRole === 'PERSONNEL'
+                ? 'Patrol Alerts & LGU Incident Reports'
+                : 'Alerts & Reports'}
           </h2>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            {isEngineer
+            {isAdmin && isEngineer
               ? 'Track automated threshold breaches, LGU webhook/SMS latency, and true-positive evaluation metrics.'
-              : 'Review shoreline alerts sent to MENRO & Bantay Dagat, mark them checked, or download reports.'}
+              : 'Review shoreline alerts sent to MENRO & Bantay Dagat, mark them checked, and notify LGU responders.'}
           </p>
         </div>
 
         <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={handleExportCsv}
-            className="inline-flex items-center gap-2 rounded-xl border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#0E262E] px-4 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-teal-950/60 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
-          >
-            <Download className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-            {isEngineer ? 'Export Telemetry & Detections (CSV)' : 'Download Data (CSV)'}
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#0E262E] px-4 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-teal-950/60 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+            >
+              <Download className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              {isEngineer ? 'Export Telemetry & Detections (CSV)' : 'Download Data (CSV)'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowPrintSummary(true)}
@@ -114,8 +147,8 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
         </div>
       </div>
 
-      {/* Thesis Evaluation Summary Strip (Always shown in Engineer View; concise summary in Field View) */}
-      {isEngineer ? (
+      {/* Thesis Evaluation Summary Strip (Admin Engineer View; Rangers see Patrol Alert Summary) */}
+      {isAdmin && isEngineer ? (
         <section
           aria-label="Thesis Performance Evaluation Summary"
           className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3.5 no-print"
@@ -238,7 +271,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
       {/* Severity Filter Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3 no-print">
         <div
-          className="inline-flex items-center gap-1 rounded-xl bg-white/80 dark:bg-[#0E262E] p-1 border border-emerald-900/10 dark:border-teal-400/20 shadow-xs"
+          className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-white/80 dark:bg-[#0E262E] p-1 border border-emerald-900/10 dark:border-teal-400/20 shadow-xs"
           role="group"
           aria-label="Filter alerts by severity"
         >
@@ -247,6 +280,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
               { id: 'ALL', fieldLabel: `All (${alerts.length})`, engLabel: `All (${alerts.length})` },
               { id: 'critical', fieldLabel: 'Urgent', engLabel: 'Critical' },
               { id: 'warning', fieldLabel: 'Needs Attention', engLabel: 'Warning' },
+              { id: 'observation', fieldLabel: 'Observations', engLabel: 'Observation' },
             ] as const
           ).map((sev) => (
             <button
@@ -263,6 +297,11 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
             </button>
           ))}
         </div>
+        {!canReview && (
+          <span className="text-xs font-medium text-amber-700 dark:text-amber-300">
+            Read-only Viewer Role — switch to Ranger or Admin to acknowledge alerts.
+          </span>
+        )}
       </div>
 
       {/* Chronological Alert Cards with Bold Color-Coded Left Accent Stripe */}
@@ -279,10 +318,13 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
         ) : (
           filteredAlerts.map((alert) => {
             const isCritical = alert.severity === 'critical';
+            const isObservation = alert.severity === 'observation';
             const latestNotif = alert.notifications[0];
             const stripeClass = isCritical
               ? 'border-l-4 border-l-rose-500'
-              : 'border-l-4 border-l-amber-500';
+              : isObservation
+                ? 'border-l-4 border-l-cyan-500'
+                : 'border-l-4 border-l-amber-500';
 
             return (
               <article
@@ -294,11 +336,15 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                     className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
                       isCritical
                         ? 'bg-rose-100 text-rose-600 dark:bg-rose-500/20 dark:text-rose-400'
-                        : 'bg-amber-100 text-amber-600 dark:bg-amber-500/20 dark:text-amber-400'
+                        : isObservation
+                          ? 'bg-cyan-100 text-cyan-700 dark:bg-cyan-500/20 dark:text-cyan-300'
+                          : 'bg-amber-100 text-amber-600 dark:bg-amber-500/20 dark:text-amber-400'
                     }`}
                   >
                     {isCritical ? (
                       <ShieldAlert className="h-5 w-5" />
+                    ) : isObservation ? (
+                      <Camera className="h-5 w-5" />
                     ) : (
                       <AlertTriangle className="h-5 w-5" />
                     )}
@@ -310,19 +356,25 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                         className={`inline-flex items-center rounded-full px-2.5 py-0.5 font-semibold ${
                           isCritical
                             ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
-                            : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                            : isObservation
+                              ? 'bg-cyan-100 text-cyan-800 dark:bg-cyan-500/20 dark:text-cyan-300'
+                              : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
                         }`}
                       >
                         {isEngineer
                           ? isCritical
                             ? 'Critical'
-                            : 'Warning'
+                            : isObservation
+                              ? 'Observation'
+                              : 'Warning'
                           : isCritical
                             ? 'Urgent Alert'
-                            : 'Needs Attention'}
+                            : isObservation
+                              ? 'Observation'
+                              : 'Needs Attention'}
                       </span>
                       <span className="text-slate-500 dark:text-slate-400">
-                        {formatFullTimestamp(alert.timestamp)}
+                        {formatFullTimestamp(alert.timestamp)} (Asia/Manila)
                       </span>
                       <span className="text-slate-400">·</span>
                       <span
@@ -355,7 +407,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                           <span className="font-mono">
                             Latency: <strong>{latestNotif.latency_ms} ms</strong> ({(latestNotif.latency_ms / 1000).toFixed(2)}s)
                           </span>
-                          {latestNotif.status !== 'Acknowledged' && (
+                          {latestNotif.status !== 'Acknowledged' && canReview && (
                             <button
                               type="button"
                               onClick={() =>
@@ -373,7 +425,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0 pl-13 lg:pl-0">
-                  {!alert.acknowledged && (
+                  {!alert.acknowledged && canReview && (
                     <button
                       type="button"
                       onClick={() => onAcknowledgeAlert(alert.id)}
@@ -393,7 +445,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                       {isEngineer ? 'Inspect Capture' : 'See Photo'}
                     </button>
                   )}
-                  {isEngineer && (
+                  {isEngineer && canReview && (
                     <button
                       type="button"
                       onClick={() => onDispatchNotification(alert.id)}
@@ -409,6 +461,101 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
           })
         )}
       </div>
+
+      {/* Audit Log Section */}
+      <section aria-label="System Audit Log" className="rounded-2xl estuarine-glass p-5 space-y-3 no-print">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+              Audit Log (Asia/Manila)
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {isAdmin
+                ? 'Tracks Admin, Ranger, and Viewer log ins & log outs (with date and timestamp), plant uploads, threshold updates, and verifications.'
+                : 'Tracks ranger verifications, plant uploads, and alert acknowledgements.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {isAdmin && (
+              <div className="flex items-center gap-1.5">
+                {(
+                  [
+                    { id: 'ALL', label: 'All Activity' },
+                    { id: 'AUTH', label: 'Log Ins & Log Outs' },
+                    { id: 'OPS', label: 'Uploads & Ops' },
+                  ] as const
+                ).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setAuditTab(t.id)}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold border transition-colors ${
+                      auditTab === t.id
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-white dark:bg-[#07171C] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-teal-400/20'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+              {visibleAuditLogs.length} shown
+            </span>
+          </div>
+        </div>
+        <div className="overflow-x-auto border border-slate-200/80 dark:border-teal-400/15 rounded-xl">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-100/90 dark:bg-[#081A20] text-slate-700 dark:text-slate-300 font-semibold">
+              <tr>
+                <th className="px-3 py-2">Date &amp; Time (PHT)</th>
+                <th className="px-3 py-2">User</th>
+                <th className="px-3 py-2">Role</th>
+                <th className="px-3 py-2">Action</th>
+                <th className="px-3 py-2">Details</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200/70 dark:divide-teal-400/10">
+              {visibleAuditLogs.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-3 py-4 text-center text-slate-500 dark:text-slate-400">
+                    No matching audit entries recorded yet.
+                  </td>
+                </tr>
+              ) : (
+                visibleAuditLogs.map((entry) => {
+                  const dt = formatManilaDateTime(entry.timestamp);
+                  return (
+                    <tr key={entry.id}>
+                      <td className="px-3 py-2 font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">
+                        {dt.full}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap text-slate-800 dark:text-slate-200">
+                        <span className="font-semibold">{entry.actor_name || entry.actor_role}</span>
+                        {entry.actor_username && (
+                          <span className="ml-1 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                            ({entry.actor_username})
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                        {entry.actor_role}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-slate-800 dark:text-slate-200">
+                        {entry.action}
+                      </td>
+                      <td className="px-3 py-2 text-slate-600 dark:text-slate-300">
+                        {entry.details}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       {/* Printable LGU Incident & Thesis Evaluation Summary Modal (Mobile Stacked Cleanly) */}
       {showPrintSummary && (

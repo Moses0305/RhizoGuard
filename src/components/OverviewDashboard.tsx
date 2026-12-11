@@ -37,6 +37,8 @@ import type {
   CloudIntegrationConfig,
   IncidentAlert,
   SensorReading,
+  StationDeviceStatus,
+  UserRole,
   VisionCapture,
 } from '../types/telemetry';
 import {
@@ -54,12 +56,16 @@ import { VisionBoundingBoxOverlay } from './VisionBoundingBoxOverlay';
 
 interface OverviewDashboardProps {
   readings: SensorReading[];
+  captures?: VisionCapture[];
   latestCapture: VisionCapture | undefined;
   alerts: IncidentAlert[];
   calibration: CalibrationConfig;
   thresholds: AlertThresholds;
   cloudConfig: CloudIntegrationConfig;
+  deviceStatus: StationDeviceStatus;
+  sseConnected?: boolean;
   viewMode: DashboardViewMode;
+  userRole?: UserRole;
   onInspectCapture: (capture: VisionCapture) => void;
   onNavigateToVision: () => void;
   onNavigateToAlerts: () => void;
@@ -110,12 +116,16 @@ const METRIC_META: Record<
 
 export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   readings,
+  captures = [],
   latestCapture,
   alerts,
   calibration,
   thresholds,
   cloudConfig,
+  deviceStatus,
+  sseConnected = false,
   viewMode,
+  userRole = 'VIEWER',
   onInspectCapture,
   onNavigateToVision,
   onNavigateToAlerts,
@@ -127,12 +137,25 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   ]);
   const [primaryThresholdMetric, setPrimaryThresholdMetric] =
     useState<ChartMetricKey>('salinity_ppt');
-  const [showBoundingBoxes, setShowBoundingBoxes] = useState(true);
+  const [showBoundingBoxes, setShowBoundingBoxes] = useState(userRole !== 'VIEWER');
   const [heartbeatSeconds, setHeartbeatSeconds] = useState(4);
 
-  const isEngineer = viewMode === 'engineer';
+  const isViewer = userRole === 'VIEWER';
+  const isEngineer = !isViewer && viewMode === 'engineer';
   const latest = readings[readings.length - 1];
   const previous = readings.length >= 2 ? readings[readings.length - 2] : latest;
+
+  // Viewers only see healthy Rhizophora photos uploaded by a Ranger or Admin
+  const viewerUploadedPhoto = useMemo(
+    () =>
+      captures.find(
+        (c) =>
+          (c.uploaded_by_role === 'ADMIN' || c.uploaded_by_role === 'PERSONNEL') &&
+          c.plant_condition !== 'UNHEALTHY'
+      ),
+    [captures]
+  );
+  const displayedPhoto = isViewer ? viewerUploadedPhoto : latestCapture;
 
   useEffect(() => {
     setHeartbeatSeconds(1);
@@ -178,20 +201,31 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           No station readings received yet
         </p>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-          Run a test check in Device &amp; Setup or connect your coastal station.
+          {userRole === 'ADMIN'
+            ? 'Run a test check in Device & Setup or connect your coastal station.'
+            : 'Waiting for coastal telemetry updates from Tawsan Mangrove Forest Ecopark.'}
         </p>
-        <button
-          type="button"
-          onClick={onNavigateToSimulator}
-          className="mt-4 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 transition-colors"
-        >
-          Open Device &amp; Setup
-        </button>
+        {userRole === 'ADMIN' && (
+          <button
+            type="button"
+            onClick={onNavigateToSimulator}
+            className="mt-4 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 transition-colors"
+          >
+            Open Device &amp; Setup
+          </button>
+        )}
       </div>
     );
   }
 
-  const healthSummary = getSanctuaryHealthSummary(latest, latestCapture, alerts, thresholds);
+  const deviceOnline = deviceStatus.status === 'ONLINE';
+  const healthSummary = getSanctuaryHealthSummary(
+    latest,
+    latestCapture,
+    alerts,
+    thresholds,
+    deviceOnline
+  );
   const phStatus = getPlainMetricStatus('ph', latest.calibrated.ph, thresholds);
   const salStatus = getPlainMetricStatus('salinity_ppt', latest.calibrated.salinity_ppt, thresholds);
   const tempStatus = getPlainMetricStatus('water_temp_c', latest.calibrated.water_temp_c, thresholds);
@@ -210,8 +244,17 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   const thresholdMeta = METRIC_META[primaryThresholdMetric];
   const activeThreshold = thresholds[thresholdMeta.thresholdKey];
 
-  const heroStyles =
-    healthSummary.tone === 'critical'
+  const viewerAllWaterHealthy =
+    phStatus.tone === 'healthy' &&
+    salStatus.tone === 'healthy' &&
+    tempStatus.tone === 'healthy' &&
+    levelStatus.tone === 'healthy';
+
+  const heroStyles = isViewer
+    ? viewerAllWaterHealthy
+      ? 'bg-gradient-to-br from-emerald-800 via-teal-900 to-[#0A2228] text-white border-emerald-400/30'
+      : 'bg-gradient-to-br from-amber-900 via-teal-950 to-[#0B2228] text-white border-amber-400/30'
+    : healthSummary.tone === 'critical'
       ? 'bg-gradient-to-br from-rose-950 via-red-900 to-slate-900 text-white border-red-400/30'
       : healthSummary.tone === 'attention'
         ? 'bg-gradient-to-br from-amber-900 via-teal-950 to-[#0B2228] text-white border-amber-400/30'
@@ -225,6 +268,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 border border-emerald-300/70 dark:border-emerald-400/30';
 
   const handleHeroAction = () => {
+    if (isViewer) {
+      onNavigateToVision();
+      return;
+    }
     if (healthSummary.primaryActionTarget === 'vision' && latestCapture) {
       onInspectCapture(latestCapture);
     } else if (healthSummary.primaryActionTarget === 'vision') {
@@ -236,6 +283,44 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Hierarchical Role Workspace Strip */}
+      <div className="rounded-2xl estuarine-glass px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-full bg-emerald-600/15 text-emerald-800 dark:text-emerald-300 px-2.5 py-0.5 font-bold">
+            {userRole === 'ADMIN'
+              ? 'Admin Command Console'
+              : userRole === 'PERSONNEL'
+                ? 'Ranger Patrol Workspace'
+                : 'Public Sanctuary Monitor (Read-Only)'}
+          </span>
+          <span className="text-slate-600 dark:text-slate-300">
+            {userRole === 'ADMIN'
+              ? 'Full calibration, threshold governance, gateway simulator, and LGU exports enabled.'
+              : userRole === 'PERSONNEL'
+                ? 'Verify camera sightings, upload Rhizophora photos, and dispatch LGU field notifications.'
+                : 'Viewing live water conditions and healthy Rhizophora apiculata photos uploaded by Rangers & Admins.'}
+          </span>
+        </div>
+        {userRole === 'PERSONNEL' && (
+          <button
+            type="button"
+            onClick={onNavigateToAlerts}
+            className="font-semibold text-emerald-700 dark:text-teal-300 hover:underline whitespace-nowrap"
+          >
+            Go to Patrol Queue →
+          </button>
+        )}
+        {userRole === 'ADMIN' && (
+          <button
+            type="button"
+            onClick={onNavigateToSimulator}
+            className="font-semibold text-emerald-700 dark:text-teal-300 hover:underline whitespace-nowrap"
+          >
+            Open Device &amp; Setup →
+          </button>
+        )}
+      </div>
+
       {/* Sanctuary Health Hero Banner */}
       <section
         aria-label="Sanctuary Health Summary"
@@ -260,10 +345,22 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
               <span className="inline-flex items-center gap-2 rounded-full bg-white/12 px-3 py-1 backdrop-blur-xs border border-white/15">
                 <span className="relative flex h-2 w-2">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
+                  {deviceOnline ? (
+                    <>
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                      <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
+                    </>
+                  ) : (
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-rose-400" />
+                  )}
                 </span>
-                {isEngineer ? `${latest.station_id} · Heartbeat ${heartbeatSeconds}s ago` : 'Station Online (Updated just now)'}
+                {isEngineer
+                  ? deviceOnline
+                    ? `${latest.station_id} · Heartbeat ${heartbeatSeconds}s ago`
+                    : `${latest.station_id} · OFFLINE (Missed Heartbeat)`
+                  : deviceOnline
+                    ? 'Station Online (Updated just now)'
+                    : 'Station Offline (Missed Heartbeat)'}
               </span>
 
               <span className="inline-flex items-center gap-1.5 rounded-full bg-white/12 px-3 py-1 backdrop-blur-xs border border-white/15">
@@ -290,15 +387,24 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                     {latest.connection_type === 'WIFI' ? 'Wi-Fi Uplink' : '4G LTE SIM7600'}
                   </span>
                   <span className="inline-flex items-center gap-1 rounded-full bg-cyan-500/20 px-3 py-1 font-mono text-cyan-200 border border-cyan-400/30">
-                    {cloudConfig.mode === 'LIVE_CLOUD' ? 'LIVE HARDWARE' : 'SIMULATION MODE'}
+                    {cloudConfig.mode === 'LIVE_CLOUD'
+                      ? 'LIVE GATEWAY'
+                      : 'MOCK PRESENTATION · GATEWAY READY'}
                   </span>
+                  {sseConnected && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-1 font-mono text-emerald-200 border border-emerald-400/30">
+                      SSE Live
+                    </span>
+                  )}
                 </>
               )}
             </div>
 
             <div className="flex items-start gap-3">
               <div className="mt-1 hidden sm:flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 border border-white/20">
-                {healthSummary.tone === 'critical' ? (
+                {isViewer ? (
+                  <Sprout className="h-5 w-5 text-emerald-200" />
+                ) : healthSummary.tone === 'critical' ? (
                   <ShieldAlert className="h-5 w-5 text-rose-200" />
                 ) : healthSummary.tone === 'attention' ? (
                   <AlertTriangle className="h-5 w-5 text-amber-200" />
@@ -308,10 +414,16 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               </div>
               <div>
                 <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-white text-balance">
-                  {healthSummary.headline}
+                  {isViewer
+                    ? viewerAllWaterHealthy
+                      ? 'Estuary Water Conditions Are Balanced at Tawsan Ecopark'
+                      : 'Water Conditions Shifting at Tawsan Mangrove Forest Ecopark'
+                    : healthSummary.headline}
                 </h2>
                 <p className="mt-1 text-sm text-emerald-50/85 leading-relaxed">
-                  {healthSummary.subtext}
+                  {isViewer
+                    ? `Water acidity (${latest.calibrated.ph.toFixed(2)} pH), brackish saltiness (${latest.calibrated.salinity_ppt.toFixed(1)} ppt), and tide depth (${latest.calibrated.water_level_cm.toFixed(1)} cm) update continuously alongside Ranger & Admin Rhizophora photos.`
+                    : healthSummary.subtext}
                 </p>
               </div>
             </div>
@@ -323,7 +435,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               onClick={handleHeroAction}
               className="inline-flex items-center gap-2 rounded-xl bg-white text-slate-900 px-4 py-2.5 text-sm font-semibold shadow-sm hover:bg-emerald-50 transition-colors whitespace-nowrap min-h-[44px]"
             >
-              <span>{healthSummary.primaryActionLabel}</span>
+              <span>{isViewer ? 'Open Camera Gallery' : healthSummary.primaryActionLabel}</span>
               <ArrowRight className="h-4 w-4 shrink-0" />
             </button>
           </div>
@@ -604,6 +716,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Shaded green band marks the healthy zone for {isEngineer ? thresholdMeta.engineerLabel : thresholdMeta.fieldLabel} ({activeThreshold.min}–{activeThreshold.max} {thresholdMeta.unit})
+                {isEngineer && activeThreshold.source ? ` · Ref: ${activeThreshold.source}` : ''}
               </p>
             </div>
             <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 shrink-0" role="group" aria-label="Toggle chart lines">
@@ -746,100 +859,121 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           </div>
         </section>
 
-        {/* Latest Camera Sighting Card */}
+        {/* Latest Camera Sighting / Viewer Uploaded Photo Card */}
         <section className="lg:col-span-5 xl:col-span-4 rounded-2xl estuarine-glass p-5 flex flex-col justify-between">
           <div>
             <div className="flex items-start justify-between gap-2 mb-3">
               <div>
                 <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                  {isEngineer ? 'Latest AI Vision Capture' : 'Latest Camera Sighting'}
+                  {isViewer
+                    ? 'Latest Uploaded Rhizophora Photo'
+                    : isEngineer
+                      ? 'Latest AI Vision Capture'
+                      : 'Latest Camera Sighting'}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {isEngineer ? 'Raspberry Pi 5 · Pi Camera Module 3' : 'Automated shoreline mangrove check'}
+                  {isViewer
+                    ? 'Shared by Rangers & Site Admins'
+                    : isEngineer
+                      ? 'Raspberry Pi 5 · Pi Camera Module 3'
+                      : 'Automated shoreline mangrove check'}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowBoundingBoxes((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-teal-400/25 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-teal-950/50 transition-colors whitespace-nowrap shrink-0"
-              >
-                {showBoundingBoxes ? (
-                  <>
-                    <EyeOff className="h-3.5 w-3.5" />
-                    Hide Highlights
-                  </>
-                ) : (
-                  <>
-                    <Eye className="h-3.5 w-3.5" />
-                    Show Highlights
-                  </>
-                )}
-              </button>
+              {!isViewer && (
+                <button
+                  type="button"
+                  onClick={() => setShowBoundingBoxes((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-teal-400/25 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-teal-950/50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  {showBoundingBoxes ? (
+                    <>
+                      <EyeOff className="h-3.5 w-3.5" />
+                      Hide Highlights
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="h-3.5 w-3.5" />
+                      Show Highlights
+                    </>
+                  )}
+                </button>
+              )}
             </div>
 
-            {latestCapture ? (
+            {displayedPhoto ? (
               <>
                 <VisionBoundingBoxOverlay
-                  imageUrl={latestCapture.image_url}
-                  alt={`Latest mangrove sighting: ${formatHealthStatusLabel(latestCapture.mangrove_status)}`}
-                  status={latestCapture.mangrove_status}
-                  detections={latestCapture.detections}
-                  showBoxes={showBoundingBoxes}
+                  imageUrl={displayedPhoto.image_url}
+                  alt={`Latest mangrove sighting: ${formatHealthStatusLabel(displayedPhoto.mangrove_status)}`}
+                  status={displayedPhoto.mangrove_status}
+                  detections={displayedPhoto.detections}
+                  showBoxes={!isViewer && showBoundingBoxes}
                 />
 
                 <div className="mt-4 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <span
                       className={`inline-flex items-center gap-1.5 text-sm font-bold ${
-                        latestCapture.human_detected ||
-                        latestCapture.physical_damage_detected ||
-                        latestCapture.mangrove_status === 'HUMAN_PRESENCE' ||
-                        latestCapture.mangrove_status === 'PHYSICAL_DAMAGE'
+                        displayedPhoto.human_detected ||
+                        displayedPhoto.physical_damage_detected ||
+                        displayedPhoto.mangrove_status === 'HUMAN_PRESENCE' ||
+                        displayedPhoto.mangrove_status === 'PHYSICAL_DAMAGE'
                           ? 'text-rose-600 dark:text-rose-400'
-                          : latestCapture.mangrove_status === 'HEALTHY'
+                          : displayedPhoto.mangrove_status === 'HEALTHY'
                             ? 'text-emerald-600 dark:text-emerald-400'
                             : 'text-amber-600 dark:text-amber-400'
                       }`}
                     >
-                      {formatHealthStatusLabel(latestCapture.mangrove_status)}
+                      {isViewer ? 'Healthy Rhizophora apiculata' : formatHealthStatusLabel(displayedPhoto.mangrove_status)}
                     </span>
                     <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                      {isEngineer
-                        ? `${Math.round(latestCapture.confidence * 100)}% AI conf.`
-                        : getCertaintyLabel(latestCapture.confidence)}
+                      {isViewer
+                        ? `Uploaded by ${displayedPhoto.uploaded_by_role === 'ADMIN' ? 'Admin' : 'Ranger'}`
+                        : isEngineer
+                          ? `${Math.round(displayedPhoto.confidence * 100)}% AI conf.`
+                          : getCertaintyLabel(displayedPhoto.confidence)}
                     </span>
                   </div>
 
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                    {getRecommendedAction(latestCapture.mangrove_status)}
+                    {isViewer
+                      ? displayedPhoto.upload_notes ||
+                        `Uploaded by ${displayedPhoto.uploaded_by_name ?? 'Patrol Team'} from Tawsan Mangrove Forest Ecopark.`
+                      : getRecommendedAction(displayedPhoto.mangrove_status)}
                   </p>
 
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                    <span>{formatFullTimestamp(latestCapture.timestamp)}</span>
-                    <span>·</span>
-                    <span>
-                      {isEngineer
-                        ? `${latestCapture.detections.length} bbox · LGU: ${latestCapture.verification_status}`
-                        : getPlainVerificationLabel(latestCapture.verification_status)}
-                    </span>
+                    <span>{formatFullTimestamp(displayedPhoto.timestamp)}</span>
+                    {!isViewer && (
+                      <>
+                        <span>·</span>
+                        <span>
+                          {isEngineer
+                            ? `${displayedPhoto.detections.length} bbox · LGU: ${displayedPhoto.verification_status}`
+                            : getPlainVerificationLabel(displayedPhoto.verification_status)}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
               </>
             ) : (
-              <div className="aspect-[4/3] rounded-xl border border-dashed border-slate-300 dark:border-teal-400/20 flex items-center justify-center p-6 text-center text-sm text-slate-500">
-                No camera photos recorded yet.
+              <div className="aspect-[4/3] rounded-xl border border-dashed border-slate-300 dark:border-teal-400/20 flex items-center justify-center p-6 text-center text-sm text-slate-500 dark:text-slate-400">
+                {isViewer
+                  ? 'No Rhizophora photos have been uploaded by a Ranger or Admin yet.'
+                  : 'No camera photos recorded yet.'}
               </div>
             )}
           </div>
 
           <div className="mt-4 pt-3 border-t border-slate-100 dark:border-teal-400/10 flex items-center gap-2">
-            {latestCapture && (
+            {displayedPhoto && (
               <button
                 type="button"
-                onClick={() => onInspectCapture(latestCapture)}
+                onClick={() => onInspectCapture(displayedPhoto)}
                 className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap min-h-[40px]"
               >
-                Review Photo
+                {isViewer ? 'View Photo' : 'Review Photo'}
               </button>
             )}
             <button
@@ -847,7 +981,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               onClick={onNavigateToVision}
               className="flex-1 inline-flex items-center justify-center rounded-xl border border-slate-300 dark:border-teal-400/25 px-3 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-teal-950/60 transition-colors whitespace-nowrap min-h-[40px]"
             >
-              All Sightings
+              {isViewer ? 'Camera Gallery' : 'All Sightings'}
             </button>
           </div>
         </section>

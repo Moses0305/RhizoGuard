@@ -67,7 +67,7 @@ test('evaluateSensorThresholds detects acidic pH drop and hypersaline spike with
   assert.equal(criticalViolations[1].severity, 'critical');
 });
 
-test('evaluateVisionThreat prioritizes human presence and physical damage as critical', () => {
+test('evaluateVisionThreat logs human presence as observation and physical damage as critical', () => {
   const human = evaluateVisionThreat({
     mangrove_status: 'HUMAN_PRESENCE',
     confidence: 0.94,
@@ -75,7 +75,18 @@ test('evaluateVisionThreat prioritizes human presence and physical damage as cri
     physical_damage_detected: false,
   });
   assert.equal(human.shouldAlert, true);
-  assert.equal(human.severity, 'critical');
+  assert.equal(human.severity, 'observation');
+  assert.match(human.title, /Observation/);
+
+  const damage = evaluateVisionThreat({
+    mangrove_status: 'PHYSICAL_DAMAGE',
+    confidence: 0.91,
+    human_detected: false,
+    physical_damage_detected: true,
+  });
+  assert.equal(damage.shouldAlert, true);
+  assert.equal(damage.severity, 'critical');
+  assert.match(damage.title, /Indicator/);
 
   const healthy = evaluateVisionThreat({
     mangrove_status: 'HEALTHY',
@@ -283,9 +294,12 @@ test('validateIngestionPayload enforces ESP32 + RPi5 JSON contract', () => {
 });
 
 import {
+  formatFullTimestamp,
+  formatManilaTime,
   getCertaintyLabel,
   getPlainMetricStatus,
   getSanctuaryHealthSummary,
+  shouldDebounceAlert,
 } from './telemetryLogic';
 
 test('getPlainMetricStatus returns caretaker-friendly labels', () => {
@@ -301,10 +315,14 @@ test('getCertaintyLabel formats plain-English certainty', () => {
   assert.equal(getCertaintyLabel(0.84), 'High Certainty (84%)');
 });
 
-test('getSanctuaryHealthSummary summarizes healthy vs attention states', () => {
+test('getSanctuaryHealthSummary summarizes healthy, attention, and offline station states', () => {
   const healthy = getSanctuaryHealthSummary(undefined, undefined, [], DEFAULT_THRESHOLDS);
   assert.equal(healthy.tone, 'healthy');
   assert.match(healthy.headline, /Sanctuary Healthy/);
+
+  const offline = getSanctuaryHealthSummary(undefined, undefined, [], DEFAULT_THRESHOLDS, false);
+  assert.equal(offline.tone, 'critical');
+  assert.match(offline.headline, /Station Offline/);
 
   const attention = getSanctuaryHealthSummary(
     undefined,
@@ -316,7 +334,7 @@ test('getSanctuaryHealthSummary summarizes healthy vs attention states', () => {
         timestamp: '2026-12-09T10:00:00Z',
         source: 'RPI5_VISION',
         severity: 'warning',
-        title: 'Early Leaf Discoloration (Chlorosis)',
+        title: 'Visible Leaf Discoloration Indicator',
         description: 'Yellowing leaves noticed.',
         capture_id: 'cap-1',
         acknowledged: false,
@@ -329,4 +347,53 @@ test('getSanctuaryHealthSummary summarizes healthy vs attention states', () => {
   assert.equal(attention.tone, 'attention');
   assert.match(attention.headline, /Mangrove Area Needs Attention/);
 });
+
+test('DEFAULT_THRESHOLDS include literature/expert source citations and shouldDebounceAlert suppresses duplicates in 10m window', () => {
+  assert.ok(DEFAULT_THRESHOLDS.ph.source.length > 5);
+  assert.ok(DEFAULT_THRESHOLDS.salinity_ppt.source.length > 5);
+  assert.ok(DEFAULT_THRESHOLDS.water_temp_c.source.length > 5);
+  assert.ok(DEFAULT_THRESHOLDS.water_level_cm.source.length > 5);
+
+  const existing: IncidentAlert[] = [
+    {
+      id: 'alt-1',
+      station_id: 'RHIZO-STN-01',
+      timestamp: '2026-12-10T03:00:00Z',
+      source: 'ESP32_HYDROLOGY',
+      severity: 'critical',
+      title: 'Acidic Water pH Drop',
+      description: 'Low pH',
+      metric_key: 'ph',
+      acknowledged: false,
+      verification_status: 'Unverified',
+      notifications: [],
+    },
+  ];
+
+  assert.equal(
+    shouldDebounceAlert(
+      existing,
+      { metric_key: 'ph', source: 'ESP32_HYDROLOGY', title: 'Acidic Water pH Drop' },
+      '2026-12-10T03:05:00Z',
+      10
+    ),
+    true
+  );
+  assert.equal(
+    shouldDebounceAlert(
+      existing,
+      { metric_key: 'ph', source: 'ESP32_HYDROLOGY', title: 'Acidic Water pH Drop' },
+      '2026-12-10T03:15:00Z',
+      10
+    ),
+    false
+  );
+});
+
+test('formatManilaTime and formatFullTimestamp convert UTC ISO timestamps to Asia/Manila (UTC+8)', () => {
+  // 2026-12-10T01:30:00Z -> 09:30 in Asia/Manila
+  assert.equal(formatManilaTime('2026-12-10T01:30:00Z'), '09:30');
+  assert.match(formatFullTimestamp('2026-12-10T01:30:00Z'), /09:30:00/);
+});
+
 
