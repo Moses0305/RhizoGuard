@@ -22,7 +22,7 @@ export type AlertSeverity = 'observation' | 'warning' | 'critical';
 
 export type AlertSource = 'ESP32_HYDROLOGY' | 'RPI5_VISION' | 'DEVICE_HEARTBEAT';
 
-export type DeliveryStatus = 'Sent' | 'Delivered' | 'Acknowledged';
+export type DeliveryStatus = 'Sent' | 'Delivered' | 'Acknowledged' | 'Failed';
 
 export interface PowerTelemetry {
   battery_voltage: number;
@@ -121,12 +121,13 @@ export interface VisionCapture {
   leaf_count?: number;
   canopy_coverage_pct?: number;
   human_detected: boolean;
+  person_scan_model?: string;
   physical_damage_detected: boolean;
   detections: DetectionBox[];
   image_url: string;
   verification_status: VerificationStatus;
   verification_notes?: string;
-  sensor_snapshot: RawSensorValues;
+  sensor_snapshot?: RawSensorValues;
   uploaded_by_role?: UserRole;
   uploaded_by_name?: string;
   plant_condition?: 'HEALTHY' | 'UNHEALTHY';
@@ -158,7 +159,7 @@ export interface StationDeviceStatus {
 export interface LguNotificationRecord {
   id: string;
   alert_id: string;
-  channel: 'SMS + Email Webhook' | 'SMS Gateway' | 'LGU Webhook';
+  channel: 'SMS + Email Webhook' | 'SMS Gateway' | 'LGU Webhook' | 'Email' | 'SMS';
   recipient: string;
   dispatched_at: string;
   status: DeliveryStatus;
@@ -233,7 +234,7 @@ export interface ThesisMetrics {
 
 export type ActiveTab = 'overview' | 'vision' | 'alerts' | 'console';
 
-export type AiProviderTarget = 'auto' | 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5';
+export type AiProviderTarget = 'auto' | 'local' | 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5';
 
 export interface AiProviderStatus {
   id: 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5';
@@ -246,6 +247,7 @@ export interface AiProviderStatus {
 
 export interface AiCapabilities {
   providers: AiProviderStatus[];
+  localOnly: boolean;
   agentEndpoints: {
     openapi: string;
     tools: string;
@@ -261,10 +263,10 @@ export interface AiCapabilities {
 export interface AiAnalysisResult {
   ok: boolean;
   mode: 'live_ai' | 'preview_synthesis';
-  provider: 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5';
+  provider: Exclude<AiProviderTarget, 'auto'>;
   model: string;
   latency_ms: number;
-  integration_status: 'connected' | 'server_key_required' | 'upstream_error';
+  integration_status: 'connected' | 'local' | 'server_key_required' | 'upstream_error';
   status_note?: string;
   summary: string;
   visual_indicator_summary: string;
@@ -280,6 +282,7 @@ export interface AuthSessionInfo {
   role: UserRole;
   displayName: string;
   username?: string;
+  stationId?: string;
   landingTab: ActiveTab;
   issuedAt: string;
   expiresAt: string;
@@ -299,6 +302,7 @@ export interface RegisteredAccountSummary {
   username: string;
   displayName: string;
   role: UserRole;
+  stationId?: string;
   createdAt: string;
 }
 

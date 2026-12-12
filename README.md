@@ -39,7 +39,7 @@ RhizoGuard is a production-ready Progressive Web App (PWA) built for local gover
 ## Local Development
 
 ### Prerequisites
-- Node.js `>= 20`
+- Node.js 22 LTS (22.13 or later) or 24 LTS
 - npm `>= 10`
 
 ### Setup & Run
@@ -50,6 +50,38 @@ npm install
 npm run dev
 ```
 Open `http://localhost:3000` in your browser.
+
+The Node server saves staff accounts in `.rhizoguard/accounts.sqlite` in the project folder. Keep that directory when moving the project, and mount it on persistent storage when running the Node server in a container.
+
+
+### Notify LGU by email and SMS
+
+When creating an account, select **Station 01 (RHIZO-STN-01)** or **Station 02 (RHIZO-STN-02)** and enter a Gmail address and mobile number. An Admin can reassign an existing user under **Staff accounts → Edit contacts**. Existing users with a legacy station can select a fixed station in **Notification contacts**.
+
+Admins manage independent alert recipient lists under **Devices & setup → Station contacts**. **Notify LGU** uses the Gmail and mobile numbers saved for the alert’s source station. A station without saved contacts needs setup before its alerts can be sent. Use **Send email** to send by email only.
+
+- **Gmail** uses `RHIZOGUARD_GMAIL_USER` and `RHIZOGUARD_GMAIL_APP_PASSWORD` in the server environment. Enable 2-Step Verification and create a [Google app password](https://support.google.com/accounts/answer/185833) for the sending account. Keep the password in the private server environment. Gmail takes precedence when its settings are complete.
+- **Resend** can also send email using `RESEND_API_KEY` and `RHIZOGUARD_ALERT_EMAIL_FROM` with a [verified sending domain](https://resend.com/docs/dashboard/domains/introduction).
+- **SMS** uses `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and either `TWILIO_MESSAGING_SERVICE_SID` or `TWILIO_FROM_NUMBER`.
+
+Restart the server after changing environment variables.
+
+The alert log shows provider acceptance as **Sent** and tracks each channel separately. If a provider is unavailable, Notify LGU offers a prefilled draft for that channel. Sending from your mail or SMS app stays manual. Sending requires the RhizoGuard API and does not use the simulator's webhook delivery records.
+
+### Built-in analysis
+
+In **Camera & Sightings**, RhizoGuard estimates visible mangrove health indicators from photo colors and canopy features. In **Device & Setup**, **Run Site Assessment** summarizes your telemetry and recorded sightings using built-in rules. Neither workflow requires an API key. Set `RHIZOGUARD_AI_MODE=local` in the server environment to disable outbound AI provider requests.
+
+**Sighting Review** compares water readings with the station's configured ranges. Choose the photo-time snapshot or the latest available station reading. The app projects one hour from the selected timestamp using a linear trend over up to three hours of readings at the same station. It withholds estimates when the reading history is sparse or stale.
+
+#### Rhizophora apiculata photo references
+
+- Figure 3 in the Palawan study compares intact and spotted leaves from the same species. [Manalo-Cadigal and Gonzales-Plasus, 2022](https://journalajfar.com/index.php/AJFAR/article/view/393)
+- The Malaysian report documents leaf blight examples identified as *R. apiculata*. [Sahibu et al., 2024](https://doi.org/10.1002/ndr2.12287)
+- Figure 1 in the drought study shows normal and progressively wilted *R. apiculata* seedlings. [Estomata and Abit](https://atr.vsu.edu.ph/index.php/ATR/article/download/318/309/599#page=8)
+- The open Mangrove Leaves collection includes 1,000 images labeled *R. apiculata* by species. Its labels support species identification. Training and validating a health classifier would also require independent health labels and enough examples across trees, sites, and lighting conditions. [Asnur, 2025](https://data.mendeley.com/datasets/fc5sm4x88c/1)
+
+The plant health classifier uses color and canopy rules. New uploads and replacement photos also use the COCO-SSD object detector in the browser to look for people. For older sightings, open the photo and select **Scan for people**. Person detection marks visible presence for review. The official TensorFlow COCO-SSD Lite model weights are served with RhizoGuard under `public/models/person/`. The installed app caches them after the first scan.
 
 ### Run Unit Tests & Type Checking
 ```bash
@@ -70,8 +102,9 @@ RhizoGuard works out-of-the-box in **Simulation Mode** with realistic 24-hour co
 
 2. **Connect RhizoGuard to Supabase**
    - In the RhizoGuard web app, open **Simulator & API**.
-   - Paste your **Supabase Project URL**, **Supabase Anon Key**, and optional **LGU Webhook URL**.
-   - Click **Save & Activate Mode** to switch to `LIVE HARDWARE` mode.
+   - Open **Supabase telemetry** and paste your **Supabase Project URL** and **publishable key**. A legacy anon key also works.
+   - Select **Connect Supabase** to verify access, then **Pull Live Telemetry**. The optional simulator webhook uses its own settings.
+   - The included SQL policies grant public reads and writes and are suitable only for an isolated demo. Use scoped access policies for a deployed database.
 
 3. **Configure Field Hardware**
    - Flash your **ESP32 DevKit V1** (C++) and **Raspberry Pi 5** (Python) using the payload contract shown below (also copyable inside the **Simulator & API** tab):

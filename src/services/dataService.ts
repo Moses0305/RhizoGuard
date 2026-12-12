@@ -32,6 +32,7 @@ import {
 } from './seedData';
 
 const STORAGE_KEYS = {
+  DELETED_CAPTURES: 'rhizoguard_deleted_captures_v1',
   READINGS: 'rhizoguard_readings_v1',
   CAPTURES: 'rhizoguard_captures_v1',
   ALERTS: 'rhizoguard_alerts_v1',
@@ -130,6 +131,29 @@ function normalizeThresholds(raw: AlertThresholds): AlertThresholds {
   };
 }
 
+export function rememberDeletedCaptures(ids: Iterable<string> = []): Set<string> {
+  const deleted = new Set<string>();
+  if (typeof window === 'undefined') return new Set(ids);
+  const saved = safeParse<unknown>(window.localStorage.getItem(STORAGE_KEYS.DELETED_CAPTURES), []);
+  if (Array.isArray(saved)) {
+    for (const id of saved) {
+      if (typeof id === 'string' && id) deleted.add(id);
+    }
+  }
+  const previousCount = deleted.size;
+  for (const id of ids) {
+    if (typeof id === 'string' && id) deleted.add(id);
+  }
+  if (deleted.size > previousCount) {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.DELETED_CAPTURES, JSON.stringify([...deleted]));
+    } catch {
+      // The server still retains its deletion record when browser storage is full or unavailable.
+    }
+  }
+  return deleted;
+}
+
 export function loadInitialState(): PersistedState {
   const anchorIso = new Date().toISOString();
   if (typeof window === 'undefined') {
@@ -152,10 +176,14 @@ export function loadInitialState(): PersistedState {
   const thresholds = normalizeThresholds(
     safeParse(window.localStorage.getItem(STORAGE_KEYS.THRESHOLDS), DEFAULT_THRESHOLDS)
   );
-  const cloudConfig = safeParse(
+  const savedCloudConfig = safeParse(
     window.localStorage.getItem(STORAGE_KEYS.CLOUD_CONFIG),
     DEFAULT_CLOUD_CONFIG
   );
+  const cloudConfig = {
+    ...savedCloudConfig,
+    lguWebhookUrl: isHttpsWebhook(savedCloudConfig.lguWebhookUrl ?? '') ? savedCloudConfig.lguWebhookUrl : '',
+  };
 
   let readings = safeParse<SensorReading[] | null>(
     window.localStorage.getItem(STORAGE_KEYS.READINGS),
@@ -173,7 +201,7 @@ export function loadInitialState(): PersistedState {
     window.localStorage.getItem(STORAGE_KEYS.CAPTURES),
     null
   );
-  if (!captures || captures.length === 0) {
+  if (!Array.isArray(captures)) {
     captures = createSeedVisionCaptures(anchorIso);
   }
 
@@ -192,6 +220,9 @@ export function loadInitialState(): PersistedState {
   if (!auditLogs) {
     auditLogs = createSeedAuditLogs(anchorIso);
   }
+  const deleted = rememberDeletedCaptures(
+    auditLogs.filter((entry) => entry.action === 'DELETE_PLANT_PHOTO').map((entry) => entry.target)
+  );
 
   const deviceStatus = safeParse<StationDeviceStatus>(
     window.localStorage.getItem(STORAGE_KEYS.DEVICE_STATUS),
@@ -200,8 +231,8 @@ export function loadInitialState(): PersistedState {
 
   return {
     readings,
-    captures,
-    alerts,
+    captures: captures.filter((capture) => !deleted.has(capture.id)),
+    alerts: alerts.filter((alert) => !alert.capture_id || !deleted.has(alert.capture_id)),
     calibration,
     thresholds,
     cloudConfig,
@@ -252,10 +283,11 @@ export function persistDeviceStatus(status: StationDeviceStatus): void {
 
 export function resetAllDemoData(): PersistedState {
   const anchorIso = new Date().toISOString();
+  const deleted = rememberDeletedCaptures();
   const state: PersistedState = {
     readings: createSeedSensorReadings(anchorIso),
-    captures: createSeedVisionCaptures(anchorIso),
-    alerts: createSeedAlerts(anchorIso),
+    captures: createSeedVisionCaptures(anchorIso).filter((capture) => !deleted.has(capture.id)),
+    alerts: createSeedAlerts(anchorIso).filter((alert) => !alert.capture_id || !deleted.has(alert.capture_id)),
     calibration: DEFAULT_CALIBRATION,
     thresholds: DEFAULT_THRESHOLDS,
     cloudConfig: DEFAULT_CLOUD_CONFIG,
@@ -300,9 +332,9 @@ export async function dispatchLguWebhookNotification(
   const id = `ntf-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
   const recipient = cloudConfig.lguRecipientLabel || 'MENRO / Bantay Dagat Coastal Desk';
 
-  if (cloudConfig.lguWebhookUrl && cloudConfig.lguWebhookUrl.startsWith('http')) {
+  if (isHttpsWebhook(cloudConfig.lguWebhookUrl)) {
     try {
-      const response = await fetch(cloudConfig.lguWebhookUrl, {
+      const response = await fetch(cloudConfig.lguWebhookUrl.trim(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -355,11 +387,69 @@ export async function dispatchLguWebhookNotification(
   };
 }
 
+export function isHttpsWebhook(value: string): boolean {
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === 'https:' && !url.username && !url.password && !url.hash;
+  } catch {
+    return false;
+  }
+}
+
+function supabaseKeyType(value: string): 'publishable' | 'anon' | null {
+  const key = value.trim();
+  if (/^sb_publishable_[a-zA-Z0-9_-]+$/.test(key)) return 'publishable';
+  const parts = key.split('.');
+  if (parts.length !== 3 || !parts.every((part) => /^[a-zA-Z0-9_-]+$/.test(part))) return null;
+  try {
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+    return payload?.role === 'anon' ? 'anon' : null;
+  } catch {
+    return null;
+  }
+}
+
+export function validateSupabaseSettings(config: CloudIntegrationConfig): string | null {
+  try {
+    const url = new URL(config.supabaseUrl.trim());
+    if (url.protocol !== 'https:' || url.pathname !== '/' || url.search || url.hash || url.username || url.password) {
+      return 'Enter the HTTPS Supabase Project URL from your project dashboard.';
+    }
+  } catch {
+    return 'Enter the HTTPS Supabase Project URL from your project dashboard.';
+  }
+  if (!supabaseKeyType(config.supabaseAnonKey)) return 'Enter the Supabase publishable key or legacy anon key from your project.';
+  return null;
+}
+
 export function isSupabaseConfigured(config: CloudIntegrationConfig): boolean {
-  return (
-    config.supabaseUrl.trim().startsWith('https://') &&
-    config.supabaseAnonKey.trim().length >= 20
-  );
+  return validateSupabaseSettings(config) === null;
+}
+
+function supabaseRequestHeaders(config: CloudIntegrationConfig): Record<string, string> {
+  const apikey = config.supabaseAnonKey.trim();
+  return supabaseKeyType(apikey) === 'anon' ? { apikey, Authorization: 'Bearer ' + apikey } : { apikey };
+}
+
+export async function checkSupabaseConnection(config: CloudIntegrationConfig): Promise<{ ok: boolean; error?: string }> {
+  const error = validateSupabaseSettings(config);
+  if (error) return { ok: false, error };
+  const baseUrl = new URL(config.supabaseUrl.trim()).origin;
+  const tables = ['sensor_readings', 'ai_detections', 'incident_alerts'];
+  try {
+    const responses = await Promise.all(tables.map((table) => fetch(baseUrl + '/rest/v1/' + table + '?select=id&limit=0', {
+      headers: supabaseRequestHeaders(config),
+      signal: AbortSignal.timeout(8000),
+      redirect: 'error',
+    })));
+    const unavailable = responses.findIndex((response) => !response.ok);
+    if (unavailable >= 0) {
+      return { ok: false, error: 'Supabase could not read ' + tables[unavailable] + ' (HTTP ' + responses[unavailable].status + '). Check the key, table and read policy.' };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Supabase could not be reached. Check your Project URL and connection.' };
+  }
 }
 
 export async function pushReadingToSupabase(
@@ -369,14 +459,13 @@ export async function pushReadingToSupabase(
   if (!isSupabaseConfigured(config)) {
     return { ok: false, message: 'Supabase credentials not configured.' };
   }
-  const baseUrl = config.supabaseUrl.replace(/\/$/, '');
+  const baseUrl = new URL(config.supabaseUrl.trim()).origin;
   try {
     const res = await fetch(`${baseUrl}/rest/v1/sensor_readings`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        apikey: config.supabaseAnonKey,
-        Authorization: `Bearer ${config.supabaseAnonKey}`,
+        ...supabaseRequestHeaders(config),
         Prefer: 'return=minimal',
       },
       body: JSON.stringify({
@@ -413,11 +502,8 @@ export async function fetchSupabaseTelemetry(config: CloudIntegrationConfig): Pr
   if (!isSupabaseConfigured(config)) {
     return { ok: false, error: 'Missing valid Supabase URL or Anon Key.' };
   }
-  const baseUrl = config.supabaseUrl.replace(/\/$/, '');
-  const headers = {
-    apikey: config.supabaseAnonKey,
-    Authorization: `Bearer ${config.supabaseAnonKey}`,
-  };
+  const baseUrl = new URL(config.supabaseUrl.trim()).origin;
+  const headers = supabaseRequestHeaders(config);
 
   try {
     const [readingsRes, capturesRes, alertsRes] = await Promise.all([
@@ -561,7 +647,7 @@ export async function processIngestionPacket(
     if (
       shouldDebounceAlert(
         [...newAlerts, ...existingAlerts],
-        { metric_key: v.metric_key, source: 'ESP32_HYDROLOGY', title: v.title },
+        { station_id: payload.station_id, metric_key: v.metric_key, source: 'ESP32_HYDROLOGY', title: v.title },
         payload.timestamp,
         10
       )
@@ -615,7 +701,7 @@ export async function processIngestionPacket(
       threatEval.shouldAlert &&
       !shouldDebounceAlert(
         [...newAlerts, ...existingAlerts],
-        { source: 'RPI5_VISION', title: threatEval.title },
+        { station_id: payload.station_id, source: 'RPI5_VISION', title: threatEval.title },
         payload.timestamp,
         10
       )

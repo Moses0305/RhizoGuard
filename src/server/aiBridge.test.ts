@@ -61,7 +61,7 @@ test('getAiCapabilities detects configured Gemini 4 Hydrogen, OpenAI GPT Astra, 
   assert.equal(gemini?.configured, true);
   assert.equal(gemini?.model, 'gemini-4-hydrogen');
   assert.equal(gpt?.configured, true);
-  assert.equal(gpt?.model, 'gpt-astra');
+  assert.equal(gpt?.model, 'gpt-6.1-terra');
   assert.equal(claude?.configured, false);
   assert.equal(claude?.model, 'claude-opus-5-5');
   assert.equal(caps.agentAuthRequired, true);
@@ -314,11 +314,13 @@ test('claimInitialPasscode, env overrides, and authenticateRoleLogin enforce rol
 test('registerUserAccount, authenticateAccountLogin, and updateAccountRoleByAdmin enforce hierarchy and reject Viewer role', () => {
   const store = createInitialServerStore('2026-12-10T02:00:00Z');
   const emptyEnv = {};
+  const contacts = { stationId: 'RHIZO-STN-01', gmail: 'demo.ranger@gmail.com', phone: '+639170000001' };
 
   // First Admin registration succeeds cleanly, duplicate username is rejected (409)
   const firstAdmin = registerUserAccount(
     store,
     {
+      ...contacts,
       displayName: 'Engr. Reyes',
       username: 'engr.reyes@menro.gov.ph',
       password: 'AdminPassword#1',
@@ -346,6 +348,7 @@ test('registerUserAccount, authenticateAccountLogin, and updateAccountRoleByAdmi
   const blockedSecondAdmin = registerUserAccount(
     store,
     {
+      ...contacts,
       displayName: 'Uninvited Admin',
       username: 'other.admin@example.com',
       password: 'Password123',
@@ -360,6 +363,7 @@ test('registerUserAccount, authenticateAccountLogin, and updateAccountRoleByAdmi
   const rangerReg = registerUserAccount(
     store,
     {
+      ...contacts,
       displayName: 'Ranger Dela Cruz',
       username: 'ranger.cruz',
       password: 'RangerPassword#1',
@@ -562,6 +566,7 @@ test('createRhizoGuardApp serverless handler serves Admin & Ranger account login
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         displayName: 'Moses Admin',
+        stationId: 'RHIZO-STN-01', gmail: 'demo.admin@gmail.com', phone: '+639170000002',
         username: 'moses.vercel@example.com',
         password: 'Password#2026',
         role: 'ADMIN',
@@ -790,6 +795,39 @@ test('classifyMangroveFromPixels, predictMangrovePhotoWithAi, and auto registerU
   assert.ok(autoUpload.aiAnalysis);
   assert.ok(autoUpload.newAlert);
   assert.equal(autoUpload.newAlert?.severity, 'critical');
+});
+
+test('replacing a photo recalculates health metrics and recommendations, and notes preserve the assessment', async () => {
+  const store = createInitialServerStore();
+  const env = { RHIZOGUARD_AI_MODE: 'local' };
+  const actor = 'Test Ranger';
+  const uploaded = await registerUploadedPlantCapture(store, {
+    imageDataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAA==',
+    pixelMetrics: { greenRatio: 0.58, yellowBrownRatio: 0.07, darkShadowRatio: 0.12, meanBrightness: 0.5 },
+  }, 'PERSONNEL', actor, env);
+  assert.equal(uploaded.capture?.plant_condition, 'HEALTHY');
+  assert.ok(uploaded.capture?.ai_care_tips?.recommended_actions.length);
+  const id = uploaded.capture.id;
+
+  const replaced = await updateUploadedPlantCapture(store, id, {
+    imageDataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAQ==',
+    plantCondition: 'HEALTHY',
+    pixelMetrics: { greenRatio: 0.12, yellowBrownRatio: 0.52, darkShadowRatio: 0.14, meanBrightness: 0.55 },
+  }, 'PERSONNEL', actor, env);
+  assert.equal(replaced.status, 200);
+  assert.equal(replaced.capture?.plant_condition, 'UNHEALTHY');
+  assert.equal(replaced.capture?.mangrove_status, 'LEAF_DISCOLORATION');
+  assert.equal(replaced.capture?.verification_status, 'Unverified');
+  assert.equal(replaced.capture?.ai_assessment?.capture_id, id);
+  assert.notEqual(replaced.capture?.discoloration_score, uploaded.capture.discoloration_score);
+  assert.notEqual(replaced.capture?.leaf_count, uploaded.capture.leaf_count);
+  assert.notEqual(replaced.capture?.canopy_coverage_pct, uploaded.capture.canopy_coverage_pct);
+  assert.ok(replaced.capture?.ai_care_tips?.recommended_actions.length);
+
+  const noted = await updateUploadedPlantCapture(store, id, { notes: 'Return next week.' }, 'PERSONNEL', actor, env);
+  assert.equal(noted.capture?.upload_notes, 'Return next week.');
+  assert.equal(noted.capture?.ai_assessment, replaced.capture?.ai_assessment);
+  assert.equal(noted.capture?.ai_care_tips, replaced.capture?.ai_care_tips);
 });
 
 test('normalizeVercelRequestUrl restores rewritten /api catch-all URLs cleanly', () => {

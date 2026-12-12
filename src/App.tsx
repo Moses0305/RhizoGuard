@@ -2,24 +2,34 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   Camera,
+  CircleCheck,
+  Ellipsis,
+  FileText,
   LogOut,
+  MapPin,
   Moon,
   Shield,
   Sliders,
   Sprout,
   Sun,
+  Users,
+  X,
 } from 'lucide-react';
+import { motion, useReducedMotion } from 'motion/react';
 import { AlertDrawer } from './components/AlertDrawer';
+import { AlertDraftDialog } from './components/AlertDraftDialog';
+import type { AlertDeliveryChannel, AlertDraftRecipient } from './utils/alertMessage';
 import { AlertsLogView } from './components/AlertsLogView';
+import { DashboardDialog } from './components/DashboardDialog';
 import { HardwareConsoleView } from './components/HardwareConsoleView';
 import { LoginScreen } from './components/LoginScreen';
+import { NotificationContactsDialog } from './components/NotificationContactsDialog';
 import { OverviewDashboard } from './components/OverviewDashboard';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ToastContainer } from './components/ToastContainer';
 import { VisionMonitorView } from './components/VisionMonitorView';
 import {
   type DashboardViewMode,
-  dispatchLguWebhookNotification,
   fetchSupabaseTelemetry,
   isSupabaseConfigured,
   loadInitialState,
@@ -34,6 +44,7 @@ import {
   persistReadings,
   persistThresholds,
   processIngestionPacket,
+  rememberDeletedCaptures,
   resetAllDemoData,
   saveThemePreference,
   saveUserRolePreference,
@@ -41,8 +52,10 @@ import {
 } from './services/dataService';
 import {
   acknowledgeAlertOnServer,
+  deletePlantCapture,
   fetchTelemetryState,
   logoutSession,
+  notifyAlertContacts,
   saveThresholdsToServer,
   sendServerHeartbeat,
   setAuthToken,
@@ -81,42 +94,35 @@ interface RoleNavItem {
 }
 
 function getNavItemsForRole(role: UserRole): RoleNavItem[] {
-  if (role === 'PERSONNEL') {
-    return [
-      { id: 'overview', label: 'Sanctuary Home', mobileLabel: 'Home', icon: Sprout },
-      { id: 'vision', label: 'Camera & Sightings', mobileLabel: 'Camera', icon: Camera },
-      { id: 'alerts', label: 'Alerts & Reports', mobileLabel: 'Alerts', icon: Bell },
-    ];
-  }
-  return [
-    { id: 'overview', label: 'Sanctuary Home', mobileLabel: 'Home', icon: Sprout },
-    { id: 'vision', label: 'Camera & Sightings', mobileLabel: 'Camera', icon: Camera },
-    { id: 'alerts', label: 'Alerts & Reports', mobileLabel: 'Alerts', icon: Bell },
-    { id: 'console', label: 'Device & Setup', mobileLabel: 'Setup', icon: Sliders },
+  const monitoring: RoleNavItem[] = [
+    { id: 'overview', label: 'Overview', mobileLabel: 'Overview', icon: Sprout },
+    { id: 'vision', label: 'Sightings', mobileLabel: 'Sightings', icon: Camera },
+    { id: 'alerts', label: role === 'PERSONNEL' ? 'Patrol alerts' : 'Alerts', mobileLabel: 'Alerts', icon: Bell },
   ];
+  return role === 'ADMIN'
+    ? [...monitoring, { id: 'console', label: 'Devices & setup', mobileLabel: 'Devices', icon: Sliders }]
+    : monitoring;
 }
 
 function getRoleMeta(role: UserRole): {
   badgeLabel: string;
-  hubSubtitle: string;
   badgeClass: string;
 } {
   if (role === 'ADMIN') {
     return {
       badgeLabel: 'Admin',
-      hubSubtitle: 'Command & Telemetry Hub',
       badgeClass:
         'bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 border-emerald-500/30',
     };
   }
   return {
     badgeLabel: 'Ranger',
-    hubSubtitle: 'Patrol & Verification Hub',
     badgeClass: 'bg-teal-500/15 text-teal-800 dark:text-teal-200 border-teal-500/30',
   };
 }
 
 export default function App() {
+  const reducedMotion = useReducedMotion();
   const [initialState] = useState(() => loadInitialState());
   const [theme, setTheme] = useState<'dark' | 'light'>(() => loadThemePreference());
   const [session, setSession] = useState<AuthSessionInfo | null>(null);
@@ -134,11 +140,18 @@ export default function App() {
 
   const [selectedCapture, setSelectedCapture] = useState<VisionCapture | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [notificationContactsOpen, setNotificationContactsOpen] = useState(false);
+  const [sendingAlert, setSendingAlert] = useState<string | null>(null);
+  const [alertDraft, setAlertDraft] = useState<{ alert: IncidentAlert; recipients: AlertDraftRecipient[] } | null>(null);
+  const [printSummaryOpen, setPrintSummaryOpen] = useState(false);
+  const [uploadRequested, setUploadRequested] = useState(false);
+  const [staffRequested, setStaffRequested] = useState(false);
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
 
   const userRole: UserRole = session?.role ?? 'PERSONNEL';
-  const effectiveViewMode: DashboardViewMode = viewMode;
+  const effectiveViewMode: DashboardViewMode = userRole === 'ADMIN' ? viewMode : 'field';
   const visibleNavItems = useMemo(() => getNavItemsForRole(userRole), [userRole]);
   const roleMeta = useMemo(() => getRoleMeta(userRole), [userRole]);
 
@@ -166,18 +179,29 @@ export default function App() {
   const pullServerState = useCallback(async () => {
     const data = await fetchTelemetryState();
     if (!data || !data.ok) return;
+    const deletedOnServer = new Set(Array.isArray(data.deletedCaptureIds) ? data.deletedCaptureIds : []);
+    const deleted = rememberDeletedCaptures(deletedOnServer);
     if (Array.isArray(data.readings)) {
       setReadings(data.readings);
       persistReadings(data.readings);
     }
     if (Array.isArray(data.captures)) {
-      setCaptures(data.captures);
-      persistCaptures(data.captures);
+      const visible = data.captures.filter((capture) => !deleted.has(capture.id));
+      setCaptures(visible);
+      persistCaptures(visible);
+      // Replay previously recorded browser removals when a stale or freshly seeded server returns them.
+      for (const capture of data.captures) {
+        if (deleted.has(capture.id) && !deletedOnServer.has(capture.id)) {
+          void deletePlantCapture(capture.id);
+        }
+      }
     }
     if (Array.isArray(data.alerts)) {
-      setAlerts(data.alerts);
-      persistAlerts(data.alerts);
+      const visible = data.alerts.filter((alert) => !alert.capture_id || !deleted.has(alert.capture_id));
+      setAlerts(visible);
+      persistAlerts(visible);
     }
+    setSelectedCapture((capture) => capture && deleted.has(capture.id) ? null : capture);
     if (Array.isArray(data.auditLogs)) {
       setAuditLogs(data.auditLogs);
       persistAuditLogs(data.auditLogs);
@@ -220,6 +244,7 @@ export default function App() {
         evt === 'capture_deleted' ||
         evt === 'capture_verified' ||
         evt === 'alert_created' ||
+        evt === 'alert_notification' ||
         evt === 'alert_acknowledged' ||
         evt === 'thresholds_updated' ||
         evt === 'audit_updated'
@@ -260,6 +285,9 @@ export default function App() {
       setSession(nextSession);
       setSelectedCapture(null);
       setDrawerOpen(false);
+      setMoreOpen(false);
+      setPrintSummaryOpen(false);
+      setUploadRequested(false);
       setActiveTab(nextSession.landingTab);
       void pullServerState();
       addToast(
@@ -277,7 +305,9 @@ export default function App() {
     void logoutSession().finally(() => {
       setAuthToken(null);
       setSession(null);
+      setAlertDraft(null);
       setDrawerOpen(false);
+      setNotificationContactsOpen(false);
       setSelectedCapture(null);
       setSseConnected(false);
       setActiveTab('overview');
@@ -343,6 +373,7 @@ export default function App() {
 
   const handleDeleteCapture = useCallback(
     (captureId: string, updatedLogs?: AuditLogEntry[]) => {
+      rememberDeletedCaptures([captureId]);
       setCaptures((prev) => {
         const next = prev.filter((c) => c.id !== captureId);
         persistCaptures(next);
@@ -608,33 +639,37 @@ export default function App() {
     [appendAudit]
   );
 
-  const handleDispatchNotification = useCallback(
-    async (alertId: string) => {
-      const target = alerts.find((a) => a.id === alertId);
-      if (!target) return;
-      const record = await dispatchLguWebhookNotification(target, cloudConfig);
-      setAlerts((prev) => {
-        const next = prev.map((a) =>
-          a.id === alertId
-            ? { ...a, notifications: [record, ...a.notifications] }
-            : a
-        );
+  const handleDispatchNotification = useCallback(async (alertId: string, channel?: AlertDeliveryChannel) => {
+    if (sendingAlert) return;
+    const alert = alerts.find((item) => item.id === alertId);
+    if (!alert) return;
+    setSendingAlert(alertId);
+    try {
+      const result = await notifyAlertContacts(alertId, channel);
+      if (!result.ok) {
+        addToast('warning', 'Notification unavailable', result.error ?? 'The alert could not be sent.');
+        return;
+      }
+      const records = result.records ?? [];
+      if (records.length) setAlerts((prev) => {
+        const next = prev.map((alert) => {
+          if (alert.id !== alertId) return alert;
+          const seen = new Set(records.map((record) => record.id));
+          return { ...alert, notifications: [...records, ...alert.notifications.filter((record) => !seen.has(record.id))] };
+        });
         persistAlerts(next);
         return next;
       });
-      appendAudit(
-        'DISPATCH_LGU_WEBHOOK',
-        alertId,
-        `Dispatched ${record.channel} to ${record.recipient}.`
-      );
-      addToast(
-        'info',
-        'LGU Alert Dispatched',
-        `${record.channel} delivered to ${record.recipient} in ${record.latency_ms} ms.`
-      );
-    },
-    [alerts, cloudConfig, addToast, appendAudit]
-  );
+      const sent = records.filter((record) => record.status === 'Sent').map((record) => record.channel);
+      if (result.drafts?.length) {
+        setDrawerOpen(false);
+        setAlertDraft({ alert, recipients: result.drafts });
+      }
+      if (sent.length) addToast('success', 'LGU notification', sent.length + ' station notification(s) accepted for delivery.');
+    } finally {
+      setSendingAlert(null);
+    }
+  }, [addToast, alerts, sendingAlert]);
 
   const handleMarkNotificationAcknowledged = useCallback(
     (alertId: string, notificationId: string) => {
@@ -710,7 +745,7 @@ export default function App() {
       addToast(
         'warning',
         'Supabase Not Configured',
-        'Enter a valid Supabase Project URL and Anon Key first.'
+        'Connect using your Supabase Project URL and publishable key first.'
       );
       return;
     }
@@ -724,12 +759,16 @@ export default function App() {
       persistReadings(result.readings);
     }
     if (result.captures) {
-      setCaptures(result.captures);
-      persistCaptures(result.captures);
+      const deleted = rememberDeletedCaptures();
+      const visible = result.captures.filter((capture) => !deleted.has(capture.id));
+      setCaptures(visible);
+      persistCaptures(visible);
     }
     if (result.alerts) {
-      setAlerts(result.alerts);
-      persistAlerts(result.alerts);
+      const deleted = rememberDeletedCaptures();
+      const visible = result.alerts.filter((alert) => !alert.capture_id || !deleted.has(alert.capture_id));
+      setAlerts(visible);
+      persistAlerts(visible);
     }
     appendAudit('SYNC_SUPABASE', 'RHIZO-STN-01', 'Synced coastal telemetry records from Supabase.');
     addToast('success', 'Supabase Telemetry Synced', 'Pulled latest coastal records from cloud database.');
@@ -776,6 +815,31 @@ export default function App() {
     return session?.landingTab ?? 'overview';
   }, [visibleNavItems, activeTab, session?.landingTab]);
 
+  useEffect(() => {
+    if (!staffRequested || safeActiveTab !== 'console') return;
+    const section = document.getElementById('staff-accounts');
+    section?.scrollIntoView({ block: 'start' });
+    section?.focus({ preventScroll: true });
+    setStaffRequested(false);
+  }, [staffRequested, safeActiveTab]);
+
+  const openStaffAccounts = () => {
+    setMoreOpen(false);
+    setStaffRequested(true);
+    setActiveTab('console');
+  };
+
+  const openPrintSummary = () => {
+    setMoreOpen(false);
+    setActiveTab('alerts');
+    setPrintSummaryOpen(true);
+  };
+
+  const openSightingUpload = () => {
+    setUploadRequested(true);
+    setActiveTab('vision');
+  };
+
   if (!session) {
     return (
       <>
@@ -791,327 +855,258 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen flex coastal-canvas text-slate-900 dark:text-slate-100 overflow-x-hidden">
-      {/* Desktop Sidebar */}
-      <aside className="hidden md:flex md:w-64 lg:w-72 md:flex-col md:fixed md:inset-y-0 border-r border-emerald-900/10 dark:border-teal-400/15 bg-white/90 dark:bg-[#081A20]/95 backdrop-blur-md z-30 no-print">
-        <div className="flex items-center gap-3 px-6 py-5 border-b border-emerald-900/10 dark:border-teal-400/15">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-600 to-teal-700 text-white shadow-sm shrink-0">
-            <Sprout className="h-5 w-5" />
-          </div>
-          <div className="min-w-0">
-            <h1 className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white truncate">
-              RhizoGuard
-            </h1>
-            <p className="text-[11px] text-emerald-700 dark:text-teal-300/80 font-medium truncate">
-              {roleMeta.hubSubtitle}
-            </p>
-          </div>
+    <div className="dashboard-shell min-h-dvh flex coastal-canvas">
+      <a className="skip-link no-print" href="#workspace">Skip to content</a>
+
+      <aside className="workspace-sidebar hidden md:flex md:w-52 lg:w-60 md:flex-col md:fixed md:inset-y-0 z-30 no-print">
+        <div className="flex items-center gap-3 px-5 py-6">
+          <span className="brand-mark grid h-10 w-10 place-items-center shrink-0"><Sprout className="h-5 w-5" /></span>
+          <p className="font-display text-xl font-semibold tracking-tight">RhizoGuard</p>
         </div>
-
-        <nav className="flex-1 px-4 py-5 space-y-1.5" aria-label="Primary Navigation">
-          {visibleNavItems.map((item) => {
-            const Icon = item.icon;
-            const active = safeActiveTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`w-full flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-all whitespace-nowrap ${
-                  active
-                    ? 'bg-emerald-700 dark:bg-emerald-600 text-white shadow-sm'
-                    : 'text-slate-700 dark:text-slate-300 hover:bg-emerald-50/90 dark:hover:bg-teal-950/60'
-                }`}
-              >
-                <span className="flex items-center gap-3">
-                  <Icon className="h-4 w-4 shrink-0" />
-                  <span>{item.label}</span>
-                </span>
-                {item.id === 'alerts' && unacknowledgedCount > 0 && (
-                  <span
-                    className={`font-mono text-xs px-1.5 py-0.5 rounded-md ${
-                      active
-                        ? 'bg-white/20 text-white'
-                        : 'bg-red-500/15 text-red-600 dark:text-red-400'
-                    }`}
-                  >
-                    {unacknowledgedCount}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+        <nav className="flex-1 px-3 py-4 space-y-1.5" aria-label="Primary navigation">
+          <p className="workspace-nav-heading px-3 pb-2">Monitoring</p>
+          {visibleNavItems.filter(({ id }) => id !== 'console').map(({ id, label, icon: Icon }) => (
+            <button key={id} type="button" onClick={() => setActiveTab(id)} aria-current={safeActiveTab === id ? 'page' : undefined}
+              className="workspace-nav-item w-full flex items-center gap-2.5 px-3 py-2 text-sm font-semibold">
+              <Icon className="h-4 w-4 shrink-0" />
+              <span className="text-left">{label}</span>
+              {id === 'alerts' && unacknowledgedCount > 0 && (
+                <span className="nav-count ml-auto font-mono text-xs px-1.5 py-0.5 rounded-md">{unacknowledgedCount}</span>
+              )}
+            </button>
+          ))}
+          {userRole === 'ADMIN' && (
+            <div className="pt-4 space-y-1">
+              <p className="workspace-nav-heading px-3 pb-1">Operations</p>
+              <button type="button" onClick={() => setActiveTab('console')} aria-current={safeActiveTab === 'console' ? 'page' : undefined}
+                className="workspace-nav-item w-full flex items-center gap-2.5 px-3 text-sm font-semibold"><Sliders className="h-4 w-4" /> Devices &amp; setup</button>
+              <button type="button" onClick={openStaffAccounts} className="workspace-nav-item w-full flex items-center gap-2.5 px-3 text-sm font-semibold"><Users className="h-4 w-4" /> Staff accounts</button>
+            </div>
+          )}
+          <div className="pt-4">
+            <p className="workspace-nav-heading px-3 pb-1">Reporting</p>
+            <button type="button" onClick={openPrintSummary} className="workspace-nav-item w-full flex items-center gap-2.5 px-3 text-sm font-semibold"><FileText className="h-4 w-4" /> LGU report</button>
+          </div>
         </nav>
-
-        <div className="p-4 border-t border-emerald-900/10 dark:border-teal-400/15 space-y-3">
+        <div className="workspace-sidebar-footer p-4 space-y-3">
           <PWAInstallButton />
-          <div className="rounded-xl border border-emerald-900/10 dark:border-teal-400/15 bg-emerald-950/[0.03] dark:bg-[#0B2027] px-3 py-2.5">
+          <p className="flex items-center gap-1.5 text-xs text-[var(--muted)]">
+            {deviceStatus.status === 'ONLINE' ? <CircleCheck className="h-4 w-4 text-[var(--accent-ink)]" /> : <Sliders className="h-4 w-4" />}
+            {cloudConfig.mode === 'SIMULATION' ? 'Simulation mode' : deviceStatus.status === 'ONLINE' ? 'Station online' : 'Station offline'}
+          </p>
+          <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-alt)] px-3 pt-2.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-100 truncate">
-                {session.displayName}
-              </span>
-              <span
-                className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider shrink-0 ${roleMeta.badgeClass}`}
-              >
+              <span className="text-xs font-semibold truncate">{session.displayName}</span>
+              <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase shrink-0 ${roleMeta.badgeClass}`}>
                 {roleMeta.badgeLabel}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700 dark:text-teal-300 hover:underline"
-            >
-              <LogOut className="h-3 w-3" />
-              Switch Role / Sign Out
+            {session.stationId && <p className="mt-1 text-xs text-[var(--muted)]">{session.stationId}</p>}
+            <button type="button" className="block py-2 text-xs font-semibold text-[var(--accent-ink)] hover:underline" onClick={() => setNotificationContactsOpen(true)}>Notification contacts</button>
+            <button type="button" onClick={handleSignOut} className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--accent-ink)] hover:underline">
+              <LogOut className="h-3.5 w-3.5" /> Sign out
             </button>
           </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-            <p className="font-medium text-slate-700 dark:text-slate-300">
-              AI-Assisted Mangrove Health &amp; Coastal Telemetry Platform
-            </p>
-            <p className="mt-0.5 italic text-emerald-700 dark:text-emerald-300/80">
-              Site: Tawsan Mangrove Forest Ecopark
-            </p>
+          <div className="flex gap-2 items-start text-xs text-[var(--muted)]">
+            <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-ink)]" />
+            <span>Tawsan Mangrove Forest Ecopark</span>
           </div>
         </div>
       </aside>
 
-      {/* Main Content Area */}
-      <div className="flex-1 md:pl-64 lg:pl-72 flex flex-col min-w-0">
-        {/* Top Utility Header */}
-        <header className="sticky top-0 z-20 flex items-center justify-between gap-1.5 sm:gap-4 border-b border-emerald-900/10 dark:border-teal-400/15 bg-white/85 dark:bg-[#07171C]/90 backdrop-blur-md px-2.5 sm:px-6 h-14 sm:h-16 no-print">
-          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0">
-            <div className="md:hidden flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-lg bg-gradient-to-br from-emerald-600 to-teal-700 text-white shrink-0">
-              <Sprout className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
-            </div>
-            <span className="hidden min-[420px]:inline md:hidden font-display text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
-              RhizoGuard
-            </span>
-            <span className="hidden md:inline font-display text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
-              {visibleNavItems.find((n) => n.id === safeActiveTab)?.label}
-            </span>
+      <div className="flex-1 md:pl-52 lg:pl-60 flex flex-col min-w-0">
+        <header className="workspace-header sticky top-0 z-20 flex items-center justify-between gap-1.5 sm:gap-4 px-2.5 sm:px-6 h-16 no-print">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="brand-mark md:hidden grid h-8 w-8 place-items-center shrink-0"><Sprout className="h-4 w-4" /></span>
+            <span className="hidden min-[430px]:inline md:hidden font-display font-semibold truncate">RhizoGuard</span>
+            <span className="hidden md:inline text-sm font-semibold text-[var(--muted)] truncate">{visibleNavItems.find((item) => item.id === safeActiveTab)?.label}</span>
           </div>
 
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-            {/* Authenticated Role Badge */}
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-lg sm:rounded-xl border px-2 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-semibold whitespace-nowrap min-h-[34px] sm:min-h-[36px] ${roleMeta.badgeClass}`}
-              title={`${roleMeta.badgeLabel}: ${session.displayName}`}
-            >
-              {userRole === 'PERSONNEL' ? (
-                <Shield className="h-3.5 w-3.5 shrink-0" />
-              ) : (
-                <Sliders className="h-3.5 w-3.5 shrink-0" />
-              )}
-              <span>{roleMeta.badgeLabel}</span>
+            <span className={`hidden min-[370px]:inline-flex items-center gap-1.5 rounded-lg border px-2 sm:px-2.5 py-1 text-xs font-semibold ${roleMeta.badgeClass}`}
+              title={`${roleMeta.badgeLabel}: ${session.displayName}`}>
+              {userRole === 'PERSONNEL' ? <Shield className="h-3.5 w-3.5 shrink-0" /> : <Sliders className="h-3.5 w-3.5 shrink-0" />}
+              {roleMeta.badgeLabel}
             </span>
-
-            {/* Field View vs Engineer View Segmented Toggle */}
-            <div
-              role="group"
-              aria-label="Dashboard detail view mode"
-              className="inline-flex items-center rounded-lg sm:rounded-xl border border-emerald-900/15 dark:border-teal-400/20 bg-emerald-950/[0.04] dark:bg-[#0B2027] p-0.5"
-            >
-              <button
-                type="button"
-                aria-pressed={effectiveViewMode === 'field'}
-                onClick={() => setViewMode('field')}
-                className={`rounded-md sm:rounded-lg px-1.5 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap min-h-[30px] sm:min-h-[32px] ${
-                  effectiveViewMode === 'field'
-                    ? 'bg-emerald-700 dark:bg-emerald-600 text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <span className="sm:hidden">Field</span>
-                <span className="hidden sm:inline">Field View</span>
+            {userRole === 'ADMIN' && <div role="group" aria-label="Dashboard detail view mode" className="segmented-control desktop-detail-control flex-nowrap">
+              <button type="button" onClick={() => setViewMode('field')} aria-pressed={effectiveViewMode === 'field'} className="control-option px-2.5 text-xs font-semibold whitespace-nowrap">
+                <span className="sm:hidden">Field</span><span className="hidden sm:inline">Field View</span>
               </button>
-              <button
-                type="button"
-                aria-pressed={effectiveViewMode === 'engineer'}
-                onClick={() => setViewMode('engineer')}
-                className={`rounded-md sm:rounded-lg px-1.5 sm:px-2.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap min-h-[30px] sm:min-h-[32px] ${
-                  effectiveViewMode === 'engineer'
-                    ? 'bg-slate-900 dark:bg-teal-500/25 text-white dark:text-teal-200 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <span className="sm:hidden">Eng</span>
-                <span className="hidden sm:inline">Engineer View</span>
+              <button type="button" onClick={() => setViewMode('engineer')} aria-pressed={effectiveViewMode === 'engineer'} className="control-option px-2.5 text-xs font-semibold whitespace-nowrap">
+                <span className="sm:hidden">Eng</span><span className="hidden sm:inline">Engineer View</span>
               </button>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-              aria-label={
-                theme === 'dark'
-                  ? 'Switch to Sunlit Estuary Daylight Mode'
-                  : 'Switch to Mangrove Canopy Night Mode'
-              }
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg sm:rounded-xl border border-emerald-900/15 dark:border-teal-400/25 bg-white dark:bg-[#0E262E] px-2 sm:px-3 py-1.5 sm:py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-emerald-50 dark:hover:bg-teal-950/60 transition-colors whitespace-nowrap min-h-[34px] sm:min-h-[38px]"
-            >
-              {theme === 'dark' ? (
-                <>
-                  <Sun className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-amber-400 shrink-0" />
-                  <span className="hidden lg:inline">Daylight Mode</span>
-                </>
-              ) : (
-                <>
-                  <Moon className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-emerald-800 shrink-0" />
-                  <span className="hidden lg:inline">Canopy Night</span>
-                </>
+            </div>}
+            <button type="button" className="icon-control header-theme-control" onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+              aria-label={theme === 'dark' ? 'Switch to daylight mode' : 'Switch to night mode'}>
+              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+            <button type="button" className="icon-control relative" onClick={() => setDrawerOpen(true)} aria-label={`Open Alerts Drawer (${unacknowledgedCount} unacknowledged)`}>
+              <Bell className="h-4 w-4" />
+              {unacknowledgedCount > 0 && (
+                <span className="nav-count absolute -top-1 -right-1 rounded-full px-1 font-mono text-[10px]" aria-hidden="true">{unacknowledgedCount}</span>
               )}
-            </button>
-
-            {/* Alerts Drawer Bell (hidden on <sm where bottom tab bar shows Alerts) */}
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(true)}
-              aria-label={`Open Alerts Drawer (${unacknowledgedCount} unacknowledged)`}
-              className="hidden sm:inline-flex relative items-center gap-1.5 rounded-xl bg-emerald-800 dark:bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 dark:hover:bg-emerald-500 transition-colors whitespace-nowrap min-h-[38px]"
-            >
-              <Bell className="h-4 w-4 shrink-0" />
-              <span>Alerts</span>
-              <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-white/15">
-                {unacknowledgedCount}
-              </span>
-            </button>
-
-            {/* Sign Out / Switch Role */}
-            <button
-              type="button"
-              onClick={handleSignOut}
-              aria-label="Sign out and switch role"
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg sm:rounded-xl border border-emerald-900/15 dark:border-teal-400/25 bg-white dark:bg-[#0E262E] px-2 sm:px-3 py-1.5 sm:py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-700 dark:hover:text-rose-300 transition-colors whitespace-nowrap min-h-[34px] sm:min-h-[38px]"
-            >
-              <LogOut className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
-              <span className="hidden sm:inline">Switch Role</span>
             </button>
           </div>
         </header>
 
-        {/* Active View Viewport */}
-        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 pb-24 md:pb-10 max-w-7xl w-full mx-auto">
-          {safeActiveTab === 'overview' && (
-            <OverviewDashboard
-              readings={readings}
-              captures={captures}
-              latestCapture={captures[0]}
-              alerts={alerts}
-              calibration={calibration}
-              thresholds={thresholds}
-              cloudConfig={cloudConfig}
-              deviceStatus={deviceStatus}
-              sseConnected={sseConnected}
-              viewMode={effectiveViewMode}
-              userRole={userRole}
-              onInspectCapture={(cap) => {
-                setSelectedCapture(cap);
-                setActiveTab('vision');
-              }}
-              onNavigateToVision={() => setActiveTab('vision')}
-              onNavigateToAlerts={() => setActiveTab('alerts')}
-              onNavigateToSimulator={() => setActiveTab('console')}
-            />
-          )}
+        <main id="workspace" tabIndex={-1} className="workspace-main flex-1 px-4 sm:px-6 xl:px-9 pt-6 sm:pt-8 max-w-[100rem] w-full mx-auto">
+          <motion.div className="workspace-view" key={safeActiveTab} initial={reducedMotion ? false : { opacity: 0, y: 5 }}
+            animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.18, ease: 'easeOut' }}>
+            {safeActiveTab === 'overview' && (
+              <OverviewDashboard
+                readings={readings}
+                captures={captures}
+                latestCapture={captures[0]}
+                alerts={alerts}
+                calibration={calibration}
+                thresholds={thresholds}
+                cloudConfig={cloudConfig}
+                deviceStatus={deviceStatus}
+                sseConnected={sseConnected}
+                viewMode={effectiveViewMode}
+                userRole={userRole}
+                onInspectCapture={(cap) => {
+                  setSelectedCapture(cap);
+                  setActiveTab('vision');
+                }}
+                onNavigateToVision={() => setActiveTab('vision')}
+                onAddSighting={openSightingUpload}
+                onNavigateToAlerts={() => setActiveTab('alerts')}
+                onNavigateToSimulator={() => setActiveTab('console')}
+              />
+            )}
 
-          {safeActiveTab === 'vision' && (
-            <VisionMonitorView
-              captures={captures}
-              selectedCapture={selectedCapture}
-              viewMode={effectiveViewMode}
-              userRole={userRole}
-              onSelectCapture={setSelectedCapture}
-              onUpdateVerification={handleUpdateVerification}
-              onUploadCapture={handleUploadedCapture}
-              onUpdateCapture={handleUpdateCapture}
-              onDeleteCapture={handleDeleteCapture}
-            />
-          )}
+            {safeActiveTab === 'vision' && (
+              <VisionMonitorView
+                accountStationId={session.stationId}
+                captures={captures}
+                alerts={alerts}
+                readings={readings}
+                thresholds={thresholds}
+                simulation={cloudConfig.mode === 'SIMULATION'}
+                selectedCapture={selectedCapture}
+                viewMode={effectiveViewMode}
+                userRole={userRole}
+                onSelectCapture={setSelectedCapture}
+                uploadRequested={uploadRequested}
+                onUploadRequestHandled={() => setUploadRequested(false)}
+                onUpdateVerification={handleUpdateVerification}
+                onUploadCapture={handleUploadedCapture}
+                onUpdateCapture={handleUpdateCapture}
+                onDeleteCapture={handleDeleteCapture}
+              />
+            )}
 
-          {safeActiveTab === 'alerts' && (
-            <AlertsLogView
-              readings={readings}
-              captures={captures}
-              alerts={alerts}
-              auditLogs={auditLogs}
-              viewMode={effectiveViewMode}
-              userRole={userRole}
-              onAcknowledgeAlert={handleAcknowledgeAlert}
-              onDispatchNotification={(id) => void handleDispatchNotification(id)}
-              onMarkNotificationAcknowledged={handleMarkNotificationAcknowledged}
-              onInspectCapture={inspectCaptureById}
-              onNotifyToast={(title, msg) => addToast('success', title, msg)}
-            />
-          )}
+            {safeActiveTab === 'alerts' && (
+              <AlertsLogView
+                readings={readings}
+                captures={captures}
+                alerts={alerts}
+                auditLogs={auditLogs}
+                viewMode={effectiveViewMode}
+                userRole={userRole}
+                onAcknowledgeAlert={handleAcknowledgeAlert}
+                sendingAlert={sendingAlert}
+                onDispatchNotification={(id, channel) => void handleDispatchNotification(id, channel)}
+                onMarkNotificationAcknowledged={handleMarkNotificationAcknowledged}
+                deviceStatus={deviceStatus}
+                simulation={cloudConfig.mode === 'SIMULATION'}
+                showPrintSummary={printSummaryOpen}
+                setShowPrintSummary={setPrintSummaryOpen}
+                onInspectCapture={inspectCaptureById}
+                onNotifyToast={(title, msg) => addToast('success', title, msg)}
+              />
+            )}
 
-          {safeActiveTab === 'console' && userRole === 'ADMIN' && (
-            <HardwareConsoleView
-              calibration={calibration}
-              thresholds={thresholds}
-              cloudConfig={cloudConfig}
-              deviceStatus={deviceStatus}
-              auditLogs={auditLogs}
-              viewMode={effectiveViewMode}
-              userRole={userRole}
-              onUpdateCalibration={handleUpdateCalibration}
-              onUpdateThresholds={handleUpdateThresholds}
-              onUpdateCloudConfig={handleUpdateCloudConfig}
-              onInjectPayload={handleInjectPayload}
-              onRefreshAuditLogs={pullServerState}
-              onSimulateOffline={handleSimulateDeviceOffline}
-              onRestoreHeartbeat={handleRestoreHeartbeat}
-              onSyncSupabase={handleSyncSupabase}
-              onResetDemoData={handleResetDemoData}
-              onNotifyToast={(title, msg) => addToast('info', title, msg)}
-            />
-          )}
+            {safeActiveTab === 'console' && userRole === 'ADMIN' && (
+              <HardwareConsoleView
+                calibration={calibration}
+                thresholds={thresholds}
+                cloudConfig={cloudConfig}
+                deviceStatus={deviceStatus}
+                latestReading={readings.at(-1)}
+                auditLogs={auditLogs}
+                viewMode={effectiveViewMode}
+                userRole={userRole}
+                onUpdateCalibration={handleUpdateCalibration}
+                onUpdateThresholds={handleUpdateThresholds}
+                onUpdateCloudConfig={handleUpdateCloudConfig}
+                onInjectPayload={handleInjectPayload}
+                onRefreshAuditLogs={pullServerState}
+                onAccountStationChanged={(username, stationId) => setSession((current) =>
+                  current && current.username === username ? { ...current, stationId } : current)}
+                onSimulateOffline={handleSimulateDeviceOffline}
+                onRestoreHeartbeat={handleRestoreHeartbeat}
+                onSyncSupabase={handleSyncSupabase}
+                onResetDemoData={handleResetDemoData}
+                onNotifyToast={(title, msg) => addToast('info', title, msg)}
+              />
+            )}
+          </motion.div>
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation Bar */}
-      <nav
-        aria-label="Mobile Navigation"
-        className={`md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-emerald-900/10 dark:border-teal-400/15 bg-white/95 dark:bg-[#081A20]/95 backdrop-blur-md grid h-16 no-print ${
-          visibleNavItems.length === 2
-            ? 'grid-cols-2'
-            : visibleNavItems.length === 3
-              ? 'grid-cols-3'
-              : 'grid-cols-4'
-        }`}
-      >
-        {visibleNavItems.map((item) => {
-          const Icon = item.icon;
-          const active = safeActiveTab === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveTab(item.id)}
-              className={`relative flex flex-col items-center justify-center gap-1 min-h-[44px] text-[11px] font-semibold transition-colors ${
-                active
-                  ? 'text-emerald-700 dark:text-emerald-400'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              <Icon className="h-5 w-5" />
-              <span>{item.mobileLabel}</span>
-              {item.id === 'alerts' && unacknowledgedCount > 0 && (
-                <span className="absolute top-1.5 right-4 h-2 w-2 rounded-full bg-red-500" />
-              )}
-            </button>
-          );
-        })}
+      <nav aria-label="Mobile navigation" className="workspace-tabbar md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-4 no-print">
+        {visibleNavItems.filter(({ id }) => id !== 'console').map(({ id, mobileLabel, icon: Icon }) => (
+          <button key={id} type="button" onClick={() => setActiveTab(id)} aria-current={safeActiveTab === id ? 'page' : undefined}
+            className="workspace-tab relative flex flex-col items-center justify-center gap-0.5 min-h-16 text-xs font-semibold">
+            <span className="tab-icon"><Icon className="h-5 w-5" /></span>
+            <span>{mobileLabel}</span>
+            {id === 'alerts' && unacknowledgedCount > 0 && <span aria-hidden="true" className="absolute top-1.5 right-4 h-2 w-2 rounded-full bg-[var(--critical)]" />}
+          </button>
+        ))}
+        <button type="button" className="workspace-tab flex flex-col items-center justify-center gap-0.5 text-xs font-semibold"
+          onClick={() => setMoreOpen(true)} aria-haspopup="dialog" aria-current={safeActiveTab === 'console' ? 'page' : undefined}>
+          <span className="tab-icon"><Ellipsis className="h-5 w-5" /></span>
+          More
+        </button>
       </nav>
-
-      {/* Overlays */}
+      {moreOpen && (
+        <DashboardDialog titleId="more-options-title" onClose={() => setMoreOpen(false)} width="max-w-md">
+          <div className="p-4 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h2 id="more-options-title" className="section-heading">Operations &amp; account</h2>
+                <p className="text-sm text-[var(--muted)]">{session.displayName} · {roleMeta.badgeLabel}</p>
+              </div>
+              <button type="button" className="icon-control" aria-label="Close more options" data-dialog-focus onClick={() => setMoreOpen(false)}><X className="h-4 w-4" /></button>
+            </div>
+            <div className="workspace-more-actions grid gap-2">
+              {session.stationId && <p className="text-sm text-[var(--muted)]">Station {session.stationId}</p>}
+              <button type="button" className="secondary-action px-3" onClick={() => { setMoreOpen(false); setNotificationContactsOpen(true); }}>Notification contacts</button>
+              {userRole === 'ADMIN' && (
+                <>
+                  <button type="button" className="secondary-action px-3 justify-start" onClick={() => { setMoreOpen(false); setActiveTab('console'); }}><Sliders className="h-4 w-4" /> Devices &amp; setup</button>
+                  <button type="button" className="secondary-action px-3 justify-start" onClick={openStaffAccounts}><Users className="h-4 w-4" /> Staff accounts</button>
+                </>
+              )}
+              <button type="button" className="secondary-action px-3 justify-start" onClick={openPrintSummary}><FileText className="h-4 w-4" /> LGU report</button>
+              {userRole === 'ADMIN' && <button type="button" className="secondary-action px-3 justify-start" onClick={() => setViewMode(effectiveViewMode === 'engineer' ? 'field' : 'engineer')}><Sliders className="h-4 w-4" /> {effectiveViewMode === 'engineer' ? 'Switch to field view' : 'Switch to engineer view'}</button>}
+              <button type="button" className="secondary-action px-3 justify-start" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
+                {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />} {theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              </button>
+              <button type="button" className="secondary-action px-3 justify-start" onClick={() => { setMoreOpen(false); handleSignOut(); }}><LogOut className="h-4 w-4" /> Sign out</button>
+              <PWAInstallButton />
+            </div>
+          </div>
+        </DashboardDialog>
+      )}
+      {notificationContactsOpen && (
+        <NotificationContactsDialog onClose={() => setNotificationContactsOpen(false)} onSaved={(stationId) => {
+          setSession((current) => current ? { ...current, stationId } : current);
+          setNotificationContactsOpen(false);
+          addToast('success', 'Staff contacts saved', 'Your account details were updated.');
+        }} />
+      )}
+      {alertDraft && <AlertDraftDialog {...alertDraft} accountStationId={session.stationId} onClose={() => setAlertDraft(null)} />}
       <AlertDrawer
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
         alerts={alerts}
         userRole={userRole}
         onAcknowledgeAlert={handleAcknowledgeAlert}
-        onDispatchNotification={(id) => void handleDispatchNotification(id)}
+        sendingAlert={sendingAlert}
+        onDispatchNotification={(id, channel) => void handleDispatchNotification(id, channel)}
         onInspectCapture={inspectCaptureById}
         onNavigateToAlertsPage={() => setActiveTab('alerts')}
       />

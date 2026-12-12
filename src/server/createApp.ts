@@ -1,3 +1,8 @@
+import { ALERT_CHANNELS, createAlertDelivery, sendAlertChannel } from './alertDelivery.ts';
+import { validateAccountContacts } from '../utils/accountContacts.ts';
+import { stationContactRevision, validateStationContacts } from './stationContacts.ts';
+import { getStationId, type StationId } from '../utils/stations.ts';
+import type { LguNotificationRecord } from '../types/telemetry.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -40,11 +45,15 @@ import {
   verifySessionToken,
 } from './aiBridge.ts';
 import type { UserRole, VerificationStatus } from '../types/telemetry.ts';
+import type { openAuthDatabase } from './authDatabase.ts';
+import type { openCaptureDeletions } from './captureDeletions.ts';
 
 export interface CreateAppOptions {
   isServerless?: boolean;
   port?: number;
   env?: Record<string, string | undefined>;
+  authDatabase?: ReturnType<typeof openAuthDatabase>;
+  captureDeletions?: ReturnType<typeof openCaptureDeletions>;
 }
 
 const SERVERLESS_STORE_PATH = path.join(os.tmpdir(), 'rhizoguard-store.json');
@@ -52,6 +61,7 @@ const SERVERLESS_STORE_PATH = path.join(os.tmpdir(), 'rhizoguard-store.json');
 interface PersistedServerlessState {
   readings?: ServerTelemetryStore['readings'];
   captures?: ServerTelemetryStore['captures'];
+  deletedCaptureIds?: string[];
   alerts?: ServerTelemetryStore['alerts'];
   calibration?: ServerTelemetryStore['calibration'];
   thresholds?: ServerTelemetryStore['thresholds'];
@@ -74,6 +84,9 @@ function hydrateServerlessStore(store: ServerTelemetryStore): void {
     if (Array.isArray(parsed.captures)) {
       store.captures = parsed.captures;
     }
+    if (Array.isArray(parsed.deletedCaptureIds)) {
+      store.deletedCaptureIds = new Set(parsed.deletedCaptureIds.filter((id) => typeof id === 'string'));
+    }
     if (Array.isArray(parsed.alerts)) {
       store.alerts = parsed.alerts;
     }
@@ -85,6 +98,11 @@ function hydrateServerlessStore(store: ServerTelemetryStore): void {
     }
     if (Array.isArray(parsed.auditLogs)) {
       store.auditLogs = parsed.auditLogs;
+      for (const entry of parsed.auditLogs) {
+        if (entry.action === 'DELETE_PLANT_PHOTO' && typeof entry.target === 'string') {
+          store.deletedCaptureIds.add(entry.target);
+        }
+      }
     }
     if (parsed.deviceStatus && typeof parsed.deviceStatus === 'object') {
       store.deviceStatus = parsed.deviceStatus;
@@ -93,6 +111,7 @@ function hydrateServerlessStore(store: ServerTelemetryStore): void {
       const envSecret = (process.env.RHIZOGUARD_SESSION_SECRET ?? '').trim();
       store.auth = {
         users: Array.isArray(parsed.auth.users) ? parsed.auth.users : [],
+        stationContacts: parsed.auth.stationContacts,
         adminPasscodeHash: parsed.auth.adminPasscodeHash,
         rangerPasscodeHash: parsed.auth.rangerPasscodeHash,
         sessionSecret: envSecret || parsed.auth.sessionSecret || store.auth.sessionSecret,
@@ -111,6 +130,7 @@ function persistServerlessStore(store: ServerTelemetryStore): void {
     const payload: PersistedServerlessState = {
       readings: store.readings,
       captures: store.captures,
+      deletedCaptureIds: [...store.deletedCaptureIds],
       alerts: store.alerts,
       calibration: store.calibration,
       thresholds: store.thresholds,
@@ -154,6 +174,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
 } {
   const isServerless = Boolean(options.isServerless);
   const appEnv = options.env ?? process.env;
+  const { authDatabase, captureDeletions } = options;
   const port = options.port ?? (Number(appEnv.PORT) || 3000);
 
   const app = express();
@@ -191,9 +212,18 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
     next();
   });
 
-  const store = createInitialServerStore();
+  const store = createInitialServerStore(undefined, appEnv);
   if (isServerless) {
     hydrateServerlessStore(store);
+  }
+  for (const id of captureDeletions?.list() ?? []) store.deletedCaptureIds.add(id);
+  store.captures = store.captures.filter((capture) => !store.deletedCaptureIds.has(capture.id));
+  store.alerts = store.alerts.filter((alert) => !alert.capture_id || !store.deletedCaptureIds.has(alert.capture_id));
+  const configuredSessionSecret = appEnv.RHIZOGUARD_SESSION_SECRET?.trim();
+  if (authDatabase) {
+    authDatabase.initialize(store.auth);
+    store.auth = authDatabase.read();
+    if (configuredSessionSecret) store.auth.sessionSecret = configuredSessionSecret;
   }
 
   const saveIfServerless = () => {
@@ -264,6 +294,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
         return;
       }
       res.locals.actorRole = verified.role;
+      res.locals.actorUsername = verified.username;
       res.locals.displayName = verified.displayName;
       next();
     };
@@ -286,7 +317,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
         return;
       }
 
-      const configuredAgentToken = (process.env.RHIZOGUARD_AGENT_TOKEN ?? '').trim();
+      const configuredAgentToken = (appEnv.RHIZOGUARD_AGENT_TOKEN ?? '').trim();
       if (configuredAgentToken && verifyAgentBearerToken(req.headers.authorization, configuredAgentToken)) {
         res.locals.actorRole = 'ADMIN';
         next();
@@ -382,7 +413,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
         gemini_4_hydrogen:
           capabilities.providers.find((p) => p.id === 'gemini-4-hydrogen')?.model ??
           'gemini-4-hydrogen',
-        gpt_astra: capabilities.providers.find((p) => p.id === 'gpt-astra')?.model ?? 'gpt-astra',
+        gpt_astra: capabilities.providers.find((p) => p.id === 'gpt-astra')?.model,
         claude_opus_5_5:
           capabilities.providers.find((p) => p.id === 'claude-opus-5.5')?.model ?? 'claude-opus-5-5',
       },
@@ -409,7 +440,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   });
 
   // Run Ecological Analysis via GPT Astra (OpenAI) or Claude Opus 5.5 (Anthropic)
-  app.post('/api/ai/analyze', async (req: Request, res: Response) => {
+  app.post('/api/ai/analyze', requireSessionOrAgent(['ADMIN', 'PERSONNEL']), async (req: Request, res: Response) => {
     const parsed = validateAnalyzeInput(req.body);
     if (!parsed.ok || !parsed.data) {
       res.status(400).json({ ok: false, error: parsed.error ?? 'Invalid analysis request.' });
@@ -427,6 +458,87 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   });
 
   // Authentication & Role Hierarchy Endpoints
+  function accountStorageError(res: Response, error: unknown): void {
+    console.error('RhizoGuard account database error:', error);
+    res.status(503).json({ ok: false, error: 'Account storage is unavailable. Please try again.' });
+  }
+
+  app.use('/api/auth', (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      if (authDatabase) {
+        store.auth = authDatabase.read();
+        if (configuredSessionSecret) store.auth.sessionSecret = configuredSessionSecret;
+      }
+    } catch (error) {
+      accountStorageError(res, error);
+      return;
+    }
+    next();
+  });
+
+  function sendAuthChange(
+    res: Response,
+    change: () => { ok: boolean; status: number }
+  ): void {
+    const previousAuth = store.auth;
+    const previousAuditLogs = store.auditLogs;
+    try {
+      const result = authDatabase
+        ? authDatabase.write((state) => {
+            store.auth = state;
+            if (configuredSessionSecret) store.auth.sessionSecret = configuredSessionSecret;
+            return change();
+          })
+        : change();
+      if (result.ok) saveIfServerless();
+      res.status(result.status).json(result);
+    } catch (error) {
+      store.auth = previousAuth;
+      store.auditLogs = previousAuditLogs;
+      accountStorageError(res, error);
+    }
+  }
+
+
+  function loadNotificationAccount(_req: Request, res: Response, next: NextFunction): void {
+    try {
+      const { actorUsername } = res.locals;
+      const auth = authDatabase?.read() ?? store.auth;
+      store.auth.stationContacts = auth.stationContacts;
+      res.locals.notificationAccount = auth.users.find((account) => account.username === actorUsername);
+      next();
+    } catch (error) {
+      accountStorageError(res, error);
+    }
+  }
+
+  app.get('/api/auth/notification-profile', requireSessionRole(['ADMIN', 'PERSONNEL']), loadNotificationAccount, (_req, res) => {
+    const account = res.locals.notificationAccount as ServerTelemetryStore['auth']['users'][number] | undefined;
+    if (!account) {
+      res.status(403).json({ ok: false, error: 'Sign in with an individual staff account to manage notification contacts.' });
+      return;
+    }
+    res.json({ ok: true, contacts: account.contacts ?? null });
+  });
+
+  app.patch('/api/auth/notification-profile', requireSessionRole(['ADMIN', 'PERSONNEL']), (req, res) => {
+    const contacts = validateAccountContacts(req.body ?? {});
+    if (!contacts.ok) {
+      res.status(400).json(contacts);
+      return;
+    }
+    sendAuthChange(res, () => {
+      const account = store.auth.users.find((user) => user.username === res.locals.actorUsername);
+      if (!account) return { ok: false, status: 403, error: 'Sign in with an individual staff account.' };
+      const assigned = getStationId(account.contacts?.stationId);
+      if (assigned && assigned !== contacts.contacts.stationId) {
+        return { ok: false, status: 403, error: 'Ask an Admin to change your assigned station.' };
+      }
+      account.contacts = contacts.contacts;
+      return { ok: true, status: 200, contacts: account.contacts };
+    });
+  });
+
   app.get('/api/auth/status', (_req: Request, res: Response) => {
     res.json({
       ok: true,
@@ -435,17 +547,15 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   });
 
   app.post('/api/auth/register', (req: Request, res: Response) => {
-    const verified = verifySessionToken(req.headers.authorization, store.auth.sessionSecret);
-    const actorRole = verified.valid && verified.role === 'ADMIN' ? 'ADMIN' : undefined;
-    const result = registerUserAccount(store, req.body, appEnv, actorRole);
-    if (result.ok) saveIfServerless();
-    res.status(result.status).json(result);
+    sendAuthChange(res, () => {
+      const verified = verifySessionToken(req.headers.authorization, store.auth.sessionSecret);
+      const actorRole = verified.valid && verified.role === 'ADMIN' ? 'ADMIN' : undefined;
+      return registerUserAccount(store, req.body, appEnv, actorRole);
+    });
   });
 
   app.post('/api/auth/setup', (req: Request, res: Response) => {
-    const result = claimInitialPasscode(store, req.body, appEnv);
-    if (result.ok) saveIfServerless();
-    res.status(result.status).json(result);
+    sendAuthChange(res, () => claimInitialPasscode(store, req.body, appEnv));
   });
 
   app.post('/api/auth/login', (req: Request, res: Response) => {
@@ -474,11 +584,89 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
     res.json({ ok: true, accounts: listRegisteredAccounts(store) });
   });
 
+  function canManageStaffContacts(username: string | undefined): boolean {
+    return username === undefined || store.auth.users.some((user) => user.username === username && user.role === 'ADMIN');
+  }
+
+  function readStationContacts(stationId: StationId) {
+    return store.auth.stationContacts?.[stationId] ?? [];
+  }
+
+  app.get('/api/auth/stations/:stationId/contacts', requireSessionRole(['ADMIN']), (req, res) => {
+    if (!canManageStaffContacts(res.locals.actorUsername)) {
+      res.status(403).json({ ok: false, error: 'Admin access is required to manage station contacts.' });
+      return;
+    }
+    const stationId = getStationId(req.params.stationId);
+    if (!stationId) {
+      res.status(404).json({ ok: false, error: 'Station not found.' });
+      return;
+    }
+    const contacts = readStationContacts(stationId);
+    res.json({ ok: true, contacts, revision: stationContactRevision(contacts) });
+  });
+
+  app.patch('/api/auth/stations/:stationId/contacts', requireSessionRole(['ADMIN']), (req, res) => {
+    const stationId = getStationId(req.params.stationId);
+    if (!stationId) {
+      res.status(404).json({ ok: false, error: 'Station not found.' });
+      return;
+    }
+    const parsed = validateStationContacts(req.body?.contacts);
+    if (!parsed.ok) {
+      res.status(400).json(parsed);
+      return;
+    }
+
+    sendAuthChange(res, () => {
+      if (!canManageStaffContacts(res.locals.actorUsername)) {
+        return { ok: false, status: 403, error: 'Admin access is required to manage station contacts.' };
+      }
+      if (req.body?.revision !== stationContactRevision(readStationContacts(stationId))) {
+        return { ok: false, status: 409, error: 'The station contacts changed. Reload the list before saving.' };
+      }
+      store.auth.stationContacts = { ...store.auth.stationContacts, [stationId]: parsed.contacts };
+      appendAuditLog(store, 'ADMIN', 'UPDATE_STATION_CONTACTS', stationId,
+        'Updated the station alert contact list.', res.locals.displayName, res.locals.actorUsername);
+      return { ok: true, status: 200, contacts: parsed.contacts, revision: stationContactRevision(parsed.contacts) };
+    });
+  });
+
+  app.get('/api/auth/accounts/:accountId/notification-profile', requireSessionRole(['ADMIN']), (req, res) => {
+    if (!canManageStaffContacts(res.locals.actorUsername)) {
+      res.status(403).json({ ok: false, error: 'Admin access is required to view staff contacts.' });
+      return;
+    }
+    const account = store.auth.users.find((user) => user.id === req.params.accountId);
+    if (!account) {
+      res.status(404).json({ ok: false, error: 'Staff account not found.' });
+      return;
+    }
+    res.json({ ok: true, contacts: account.contacts ?? null });
+  });
+
+  app.patch('/api/auth/accounts/:accountId/notification-profile', requireSessionRole(['ADMIN']), (req, res) => {
+    const contacts = validateAccountContacts(req.body ?? {});
+    if (!contacts.ok) {
+      res.status(400).json(contacts);
+      return;
+    }
+    sendAuthChange(res, () => {
+      if (!canManageStaffContacts(res.locals.actorUsername)) {
+        return { ok: false, status: 403, error: 'Admin access is required to edit staff contacts.' };
+      }
+      const account = store.auth.users.find((user) => user.id === req.params.accountId);
+      if (!account) return { ok: false, status: 404, error: 'Staff account not found.' };
+      account.contacts = contacts.contacts;
+      appendAuditLog(store, 'ADMIN', 'AUTH_UPDATE_CONTACTS', account.id,
+        'Updated notification contacts for ' + account.displayName + '.', res.locals.displayName, res.locals.actorUsername);
+      return { ok: true, status: 200, contacts: account.contacts };
+    });
+  });
+
   app.patch('/api/auth/accounts/:accountId/role', requireSessionRole(['ADMIN']), (req: Request, res: Response) => {
     const accountId = String(req.params.accountId ?? '');
-    const result = updateAccountRoleByAdmin(store, accountId, req.body);
-    if (result.ok) saveIfServerless();
-    res.status(result.status).json(result);
+    sendAuthChange(res, () => updateAccountRoleByAdmin(store, accountId, req.body));
   });
 
   app.get('/api/auth/me', (req: Request, res: Response) => {
@@ -497,9 +685,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   });
 
   app.post('/api/auth/ranger-passcode', requireSessionRole(['ADMIN']), (req: Request, res: Response) => {
-    const result = updateRangerPasscodeByAdmin(store, req.body, appEnv);
-    if (result.ok) saveIfServerless();
-    res.status(result.status).json(result);
+    sendAuthChange(res, () => updateRangerPasscodeByAdmin(store, req.body, appEnv));
   });
 
   // Telemetry State Read & Client Snapshot Sync
@@ -508,6 +694,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
       ok: true,
       readings: store.readings,
       captures: store.captures,
+      deletedCaptureIds: [...store.deletedCaptureIds],
       alerts: store.alerts,
       calibration: store.calibration,
       thresholds: store.thresholds,
@@ -515,6 +702,97 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
       deviceStatus: store.deviceStatus,
       lastSyncedAt: store.lastSyncedAt,
     });
+  });
+
+
+  const recentDispatches = new Map<string, number>();
+  const inFlightAlerts = new Set<string>();
+  const acceptedContacts = new Map<string, { expiresAt: number; records: Map<string, LguNotificationRecord> }>();
+
+  app.post('/api/telemetry/alerts/:alertId/notify', requireSessionRole(['ADMIN', 'PERSONNEL']), loadNotificationAccount, async (req, res) => {
+    const account = res.locals.notificationAccount as ServerTelemetryStore['auth']['users'][number] | undefined;
+    if (!account) {
+      res.status(403).json({ ok: false, error: 'Sign in with an individual staff account to send alerts.' });
+      return;
+    }
+    const alert = store.alerts.find((item) => item.id === req.params.alertId);
+    if (!alert) {
+      res.status(404).json({ ok: false, error: 'This alert is unavailable on the server. Refresh Alerts and try again.' });
+      return;
+    }
+    const stationId = getStationId(alert.station_id);
+    if (!stationId) {
+      res.status(409).json({ ok: false, error: 'This alert has no fixed source station. Station alerts must come from Station 01 or Station 02.' });
+      return;
+    }
+    const contacts = readStationContacts(stationId);
+    if (!contacts.length) {
+      res.status(409).json({ ok: false, missingStationContacts: stationId,
+        error: 'Add a contact for ' + stationId + ' in Devices & setup → Station contacts before sending this alert.' });
+      return;
+    }
+
+    const requestedChannel = req.body?.channel;
+    const channels = ALERT_CHANNELS.filter((channel) => requestedChannel === undefined || channel === requestedChannel);
+    if (!channels.length) {
+      res.status(400).json({ ok: false, error: 'Choose Email or SMS.' });
+      return;
+    }
+    const targets = contacts.flatMap((contact, index) => {
+      const delivery = createAlertDelivery(appEnv, alert, contact, getStationId(account.contacts?.stationId));
+      return channels.map((channel) => {
+        const address = channel === 'Email' ? contact.gmail : contact.phone;
+        return { key: channel + ':' + address, channel, address, name: contact.name,
+          label: 'Station contact ' + (index + 1), request: delivery[channel] };
+      });
+    });
+    const now = Date.now();
+    for (const [key, expiresAt] of recentDispatches) {
+      if (expiresAt <= now) recentDispatches.delete(key);
+    }
+    for (const [key, entry] of acceptedContacts) {
+      if (entry.expiresAt <= now && !inFlightAlerts.has(key)) acceptedContacts.delete(key);
+    }
+
+    const alertKey = stationId + ':' + alert.id;
+    const prior = acceptedContacts.get(alertKey)?.records ?? new Map<string, LguNotificationRecord>();
+    const pending = targets.flatMap((target) => target.request && !prior.has(target.key) ? [{ ...target, request: target.request }] : []);
+    if (inFlightAlerts.has(alertKey) || (pending.length && recentDispatches.has(account.id))) {
+      res.status(429).json({ ok: false, error: 'A notification was just requested. Wait 30 seconds and try again.' });
+      return;
+    }
+
+    inFlightAlerts.add(alertKey);
+    if (pending.length) recentDispatches.set(account.id, now + 30_000);
+    try {
+      const attempts = await Promise.all(pending.map(async (target) => ({
+        key: target.key,
+        record: await sendAlertChannel(alert.id, target.channel, target.request, target.label),
+      })));
+      const records = attempts.map((attempt) => attempt.record);
+      for (const { key, record } of attempts) {
+        if (record.status === 'Sent') prior.set(key, record);
+      }
+      if (records.length) {
+        acceptedContacts.set(alertKey, { expiresAt: now + 10 * 60_000, records: prior });
+        const currentAlert = store.alerts.find((item) => item.id === alert.id);
+        if (currentAlert) currentAlert.notifications = [...records, ...currentAlert.notifications];
+        appendAuditLog(store, account.role, 'DISPATCH_LGU_CONTACTS', alert.id,
+          records.map((record) => record.channel + ': ' + record.status).join(', '), account.displayName, account.username);
+        store.lastSyncedAt = new Date().toISOString();
+        saveIfServerless();
+        broadcastSseEvent('alert_notification', { alertId: alert.id });
+      }
+      const drafts = targets.filter((target) => !prior.has(target.key))
+        .map(({ channel, address, name }) => ({ channel, address, name }));
+      const accepted = targets.flatMap((target) => {
+        const record = prior.get(target.key);
+        return record ? [record] : [];
+      });
+      res.json({ ok: true, records: [...records.filter((record) => record.status === 'Failed'), ...accepted], drafts });
+    } finally {
+      inFlightAlerts.delete(alertKey);
+    }
   });
 
   app.get('/api/telemetry/audit', (_req: Request, res: Response) => {
@@ -531,17 +809,34 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
       store.readings = body.readings.slice(-96) as typeof store.readings;
     }
     if (Array.isArray(body.captures) && body.captures.length > 0) {
-      const incoming = body.captures as typeof store.captures;
-      const seen = new Set(incoming.map((c) => c.id));
-      const serverOnlyUploads = store.captures.filter(
-        (c) => !seen.has(c.id) && Boolean(c.uploaded_by_role)
-      );
-      store.captures = [...serverOnlyUploads, ...incoming]
-        .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
-        .slice(0, 60);
+      const incoming = (body.captures as typeof store.captures)
+        .filter((capture) => !store.deletedCaptureIds.has(capture.id));
+      if (incoming.length > 0) {
+        const seen = new Set(incoming.map((capture) => capture.id));
+        const serverOnlyUploads = store.captures.filter(
+          (capture) => !seen.has(capture.id) && Boolean(capture.uploaded_by_role)
+        );
+        store.captures = [...serverOnlyUploads, ...incoming]
+          .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+          .slice(0, 60);
+      }
     }
     if (Array.isArray(body.alerts)) {
-      store.alerts = body.alerts.slice(0, 100) as typeof store.alerts;
+      const byId = new Map(store.alerts.map((alert) => [alert.id, alert]));
+      store.alerts = (body.alerts as typeof store.alerts)
+        .filter((alert) => !alert.capture_id || !store.deletedCaptureIds.has(alert.capture_id))
+        .slice(0, 100)
+        .map((alert) => {
+          const incoming = Array.isArray(alert.notifications) ? alert.notifications : [];
+          const serverRecords = byId.get(alert.id)?.notifications ?? [];
+          const acknowledged = new Set(incoming.filter((record) => record.status === 'Acknowledged').map((record) => record.id));
+          const contacts = serverRecords
+            .filter((record) => record.channel === 'Email' || record.channel === 'SMS')
+            .map((record) => record.status === 'Sent' && acknowledged.has(record.id)
+              ? { ...record, status: 'Acknowledged' as const } : record);
+          const other = incoming.filter((record) => record.channel !== 'Email' && record.channel !== 'SMS');
+          return { ...alert, notifications: [...contacts, ...other] };
+        });
     }
     if (body.calibration && typeof body.calibration === 'object') {
       store.calibration = body.calibration as typeof store.calibration;
@@ -570,8 +865,10 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   app.post(
     '/api/captures/analyze-photo',
     requireSessionRole(['ADMIN', 'PERSONNEL']),
+    loadNotificationAccount,
     async (req: Request, res: Response) => {
-      const result = await predictMangrovePhotoWithAi(store, req.body, appEnv);
+      const account = res.locals.notificationAccount as ServerTelemetryStore['auth']['users'][number] | undefined;
+      const result = await predictMangrovePhotoWithAi(store, req.body, appEnv, undefined, getStationId(account?.contacts?.stationId));
       res.status(result.status).json(result);
     }
   );
@@ -580,6 +877,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   app.post(
     '/api/captures/upload',
     requireSessionRole(['ADMIN', 'PERSONNEL']),
+    loadNotificationAccount,
     async (req: Request, res: Response) => {
       const actorRole = (res.locals.actorRole as UserRole) ?? 'PERSONNEL';
       const actorName =
@@ -588,7 +886,13 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
           : actorRole === 'ADMIN'
             ? 'Site Admin'
             : 'Field Ranger';
-      const result = await registerUploadedPlantCapture(store, req.body, actorRole, actorName, appEnv);
+      const account = res.locals.notificationAccount as ServerTelemetryStore['auth']['users'][number] | undefined;
+      const stationId = getStationId(account?.contacts?.stationId);
+      if (account && !stationId) {
+        res.status(409).json({ ok: false, error: 'Choose your assigned station in Notification contacts before saving a sighting.' });
+        return;
+      }
+      const result = await registerUploadedPlantCapture(store, req.body, actorRole, actorName, appEnv, stationId);
       if (!result.ok) {
         res.status(result.status).json(result);
         return;
@@ -651,6 +955,10 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
     requireSessionRole(['ADMIN', 'PERSONNEL']),
     (req: Request, res: Response) => {
       const captureId = String(req.params.captureId ?? '');
+      if (store.deletedCaptureIds.has(captureId)) {
+        res.json({ ok: true, deletedId: captureId, auditLogs: store.auditLogs });
+        return;
+      }
       const actorRole = (res.locals.actorRole as UserRole) ?? 'PERSONNEL';
       const actorName =
         typeof res.locals.displayName === 'string' && res.locals.displayName.trim()
@@ -658,6 +966,15 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
           : actorRole === 'ADMIN'
             ? 'Site Admin'
             : 'Field Ranger';
+      if (captureDeletions && store.captures.some((capture) => capture.id === captureId)) {
+        try {
+          captureDeletions.record(captureId);
+        } catch (error) {
+          console.error('RhizoGuard could not save capture deletion:', error);
+          res.status(503).json({ ok: false, error: 'The removal could not be saved. Please try again.' });
+          return;
+        }
+      }
       const result = deleteUploadedPlantCapture(store, captureId, actorRole, actorName);
       if (!result.ok) {
         res.status(result.status).json(result);

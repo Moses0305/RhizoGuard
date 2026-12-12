@@ -203,7 +203,7 @@ export function evaluateVisionThreat(capture: {
       shouldAlert: true,
       severity: 'observation',
       title: 'Human Presence Observation',
-      description: `Raspberry Pi 5 visual detector logged human activity near Rhizophora apiculata (${pct}% confidence). Observation only — no identity tracking or automatic threat status.`,
+      description: `A person was detected near Rhizophora apiculata (${pct}% confidence). Review the activity in the photo before determining a cause or threat.`,
     };
   }
 
@@ -247,7 +247,7 @@ export function evaluateVisionThreat(capture: {
 
 export function shouldDebounceAlert(
   existingAlerts: IncidentAlert[],
-  matchKey: { metric_key?: string; source: IncidentAlert['source']; title: string },
+  matchKey: { metric_key?: string; source: IncidentAlert['source']; title: string; station_id?: string },
   timestampIso: string,
   cooldownMinutes = 10
 ): boolean {
@@ -256,6 +256,7 @@ export function shouldDebounceAlert(
   const windowMs = cooldownMinutes * 60 * 1000;
 
   return existingAlerts.some((a) => {
+    if (matchKey.station_id && a.station_id !== matchKey.station_id) return false;
     const sameTarget = matchKey.metric_key
       ? a.metric_key === matchKey.metric_key && a.title === matchKey.title
       : a.source === matchKey.source && a.title === matchKey.title;
@@ -282,7 +283,6 @@ export function filterVisionCaptures(
   }
   return captures.filter(
     (c) =>
-      !c.human_detected &&
       !c.physical_damage_detected &&
       c.mangrove_status !== 'HUMAN_PRESENCE' &&
       c.mangrove_status !== 'PHYSICAL_DAMAGE'
@@ -444,10 +444,10 @@ export function generateTelemetryCsv(
         c.human_detected,
         c.physical_damage_detected,
         c.verification_status,
-        c.sensor_snapshot.ph,
-        c.sensor_snapshot.salinity_ppt,
-        c.sensor_snapshot.water_temp_c,
-        c.sensor_snapshot.water_level_cm,
+        c.sensor_snapshot?.ph ?? '',
+        c.sensor_snapshot?.salinity_ppt ?? '',
+        c.sensor_snapshot?.water_temp_c ?? '',
+        c.sensor_snapshot?.water_level_cm ?? '',
       ]
         .map(escapeCsvCell)
         .join(',')

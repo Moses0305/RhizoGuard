@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from 'react';
+import { AccountContactFields } from './AccountContactFields';
+import { NotificationContactsDialog } from './NotificationContactsDialog';
+import { StationContactsPanel } from './StationContactsPanel';
+import { EMPTY_ACCOUNT_CONTACTS } from '../utils/accountContacts';
 import {
   Bot,
+  CircleCheck,
+  CircleOff,
   Camera,
   Check,
   Cloud,
@@ -17,7 +23,7 @@ import {
   Users,
   Zap,
 } from 'lucide-react';
-import type { DashboardViewMode } from '../services/dataService';
+import { checkSupabaseConnection, isHttpsWebhook, type DashboardViewMode } from '../services/dataService';
 import {
   type AgentToolsResponse,
   fetchAgentToolsManifest,
@@ -43,10 +49,12 @@ import type {
   IngestionPayload,
   MangroveHealthStatus,
   RegisteredAccountSummary,
+  SensorReading,
   StationDeviceStatus,
   UserRole,
 } from '../types/telemetry';
 import { VISION_IMAGE_PATHS } from '../services/seedData';
+import { STATIONS, getStationId, type StationId } from '../utils/stations';
 import {
   calculateTemperatureCompensatedSalinity,
   formatFullTimestamp,
@@ -58,6 +66,7 @@ interface HardwareConsoleViewProps {
   thresholds: AlertThresholds;
   cloudConfig: CloudIntegrationConfig;
   deviceStatus: StationDeviceStatus;
+  latestReading?: SensorReading;
   auditLogs?: AuditLogEntry[];
   viewMode?: DashboardViewMode;
   userRole: UserRole;
@@ -70,6 +79,7 @@ interface HardwareConsoleViewProps {
   onSyncSupabase: () => Promise<void>;
   onResetDemoData: () => void;
   onRefreshAuditLogs?: () => Promise<void> | void;
+  onAccountStationChanged: (username: string, stationId: string) => void;
   onNotifyToast: (title: string, message: string) => void;
 }
 
@@ -152,6 +162,7 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
   thresholds,
   cloudConfig,
   deviceStatus,
+  latestReading,
   auditLogs: propAuditLogs,
   viewMode = 'field',
   userRole,
@@ -164,6 +175,7 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
   onSyncSupabase,
   onResetDemoData,
   onRefreshAuditLogs,
+  onAccountStationChanged,
   onNotifyToast,
 }) => {
   const isAdmin = userRole === 'ADMIN';
@@ -172,6 +184,7 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
   const [simEc, setSimEc] = useState(38.6);
   const [simTemp, setSimTemp] = useState(28.4);
   const [simLevel, setSimLevel] = useState(72.5);
+  const [simStation, setSimStation] = useState<StationId>(getStationId(latestReading?.station_id) ?? STATIONS[0].id);
   const [simConn, setSimConn] = useState<ConnectionType>('4G_LTE_SIM7600');
   const [simSolar, setSimSolar] = useState(true);
   const [injecting, setInjecting] = useState(false);
@@ -180,13 +193,18 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
   const [calDraft, setCalDraft] = useState<CalibrationConfig>(calibration);
   const [threshDraft, setThreshDraft] = useState<AlertThresholds>(thresholds);
   const [cloudDraft, setCloudDraft] = useState<CloudIntegrationConfig>(cloudConfig);
+  const [cloudError, setCloudError] = useState<string>();
+  const [webhookError, setWebhookError] = useState<string>();
+  const [checkingSupabase, setCheckingSupabase] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [firmwareTab, setFirmwareTab] = useState<'json' | 'esp32' | 'rpi5'>('json');
 
   // GPT Astra & Claude Opus 5.5 AI Bridge State
   const [aiCaps, setAiCaps] = useState<AiCapabilities | null>(null);
+  const cloudProviders = aiCaps?.providers.filter((provider) => provider.configured) ?? [];
+  const showCloudTools = Boolean(aiCaps && !aiCaps.localOnly);
   const [agentManifest, setAgentManifest] = useState<AgentToolsResponse | null>(null);
-  const [selectedAiProvider, setSelectedAiProvider] = useState<AiProviderTarget>('gpt-astra');
+  const [selectedAiProvider, setSelectedAiProvider] = useState<AiProviderTarget>('local');
   const [aiTab, setAiTab] = useState<'gpt-astra' | 'claude-opus' | 'openapi'>('gpt-astra');
   const [aiRunning, setAiRunning] = useState(false);
   const [aiReport, setAiReport] = useState<AiAnalysisResult | null>(null);
@@ -196,9 +214,11 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
   const [rangerConfigured, setRangerConfigured] = useState(false);
   const [savingRangerPasscode, setSavingRangerPasscode] = useState(false);
   const [accounts, setAccounts] = useState<RegisteredAccountSummary[]>([]);
+  const [editingContacts, setEditingContacts] = useState<RegisteredAccountSummary | null>(null);
   const [newAccName, setNewAccName] = useState('');
   const [newAccUser, setNewAccUser] = useState('');
   const [newAccPass, setNewAccPass] = useState('');
+  const [newAccContacts, setNewAccContacts] = useState(EMPTY_ACCOUNT_CONTACTS);
   const [newAccRole, setNewAccRole] = useState<UserRole>('PERSONNEL');
   const [creatingAccount, setCreatingAccount] = useState(false);
   const [updatingRoleId, setUpdatingRoleId] = useState<string | null>(null);
@@ -227,6 +247,43 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
       active = false;
     };
   }, [isAdmin]);
+
+
+  async function connectSupabase() {
+    setCloudError(undefined);
+    setCheckingSupabase(true);
+    const config = {
+      ...cloudConfig,
+      supabaseUrl: cloudDraft.supabaseUrl.trim(),
+      supabaseAnonKey: cloudDraft.supabaseAnonKey.trim(),
+      mode: 'LIVE_CLOUD' as const,
+    };
+    try {
+      const result = await checkSupabaseConnection(config);
+      if (!result.ok) {
+        setCloudError(result.error);
+        return;
+      }
+      setCloudDraft((draft) => ({ ...draft, mode: config.mode }));
+      onUpdateCloudConfig(config);
+      onNotifyToast('Supabase connected', 'Use Pull Live Telemetry to load your project records.');
+    } finally {
+      setCheckingSupabase(false);
+    }
+  }
+
+  function saveWebhook() {
+    const url = cloudDraft.lguWebhookUrl.trim();
+    if (url && !isHttpsWebhook(url)) {
+      setWebhookError('Enter an HTTPS webhook URL supplied by the receiving service, or clear this field.');
+      return;
+    }
+    setWebhookError(undefined);
+    const updated = { ...cloudConfig, lguWebhookUrl: url, lguRecipientLabel: cloudDraft.lguRecipientLabel.trim() };
+    setCloudDraft((draft) => ({ ...draft, lguWebhookUrl: url }));
+    onUpdateCloudConfig(updated);
+    onNotifyToast(url ? 'Webhook settings saved' : 'Webhook disabled', 'Notify LGU continues to use the account contacts.');
+  }
 
   const handleRefreshSessionAudits = async () => {
     setRefreshingAudit(true);
@@ -274,6 +331,7 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
     setCreatingAccount(true);
     try {
       const res = await registerAccount({
+        ...newAccContacts,
         displayName: newAccName.trim(),
         username: newAccUser.trim(),
         password: newAccPass,
@@ -286,6 +344,7 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
       setNewAccName('');
       setNewAccUser('');
       setNewAccPass('');
+      setNewAccContacts(EMPTY_ACCOUNT_CONTACTS);
       const refreshed = await fetchRegisteredAccounts();
       setAccounts(refreshed);
       onNotifyToast(
@@ -396,7 +455,7 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
     const sal = calculateTemperatureCompensatedSalinity(ec, temp).salinityPpt;
 
     await onInjectPayload({
-      station_id: 'RHIZO-STN-01',
+      station_id: simStation,
       timestamp: new Date().toISOString(),
       connection_type: simConn,
       power: {
@@ -497,7 +556,7 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
     };
 
     await onInjectPayload({
-      station_id: 'RHIZO-STN-01',
+      station_id: simStation,
       timestamp: new Date().toISOString(),
       connection_type: simConn,
       power: {
@@ -556,15 +615,15 @@ def flush_sqlite_queue(conn):
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
         <div>
-          <h2 className="font-display text-2xl font-bold text-slate-900 dark:text-slate-100 tracking-tight">
+          <h1 className="page-heading">
             {viewMode === 'engineer'
-              ? 'Device & Setup — Mock Simulator, Calibration & Gateway Console'
-              : 'Device & Setup'}
-          </h2>
-          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+              ? 'Engineering console'
+              : 'Devices & setup'}
+          </h1>
+          <p className="page-description mt-2">
             {viewMode === 'engineer'
-              ? 'Mock presentation mode (no hardware attached yet). Test ESP32 + RPi 5 gateway contracts, literature-backed thresholds, and AI bridges.'
-              : 'Run scripted mangrove scenarios, adjust sensor calibration, or prepare your station gateway.'}
+              ? 'Monitor the station gateway, configure sensor thresholds, and review technical activity.'
+              : 'Review station connectivity, check sensor configuration, and manage operational settings.'}
           </p>
         </div>
 
@@ -579,44 +638,45 @@ def flush_sqlite_queue(conn):
         </button>
       </div>
 
-      {/* Presentation Mode + Role Lock Banner */}
-      <div className="rounded-2xl estuarine-glass p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
-        <div className="space-y-0.5">
+      <section className="estuarine-glass p-4 sm:p-5 space-y-4" aria-labelledby="gateway-overview">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 id="gateway-overview" className="section-heading">{deviceStatus.device_id}</h2>
+            <p className="mt-1 text-xs text-[var(--muted)]">Tawsan Mangrove Forest Ecopark · {deviceStatus.gateway_type}</p>
+          </div>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 px-2.5 py-0.5 text-[11px] font-mono font-semibold text-cyan-700 dark:text-cyan-300">
-              MOCK PRESENTATION MODE (NO HARDWARE CONNECTED)
+            <span className="status-tag inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold" data-tone={deviceStatus.status === 'ONLINE' ? undefined : 'offline'}>
+              {deviceStatus.status === 'ONLINE' ? <CircleCheck className="h-4 w-4" /> : <CircleOff className="h-4 w-4" />}
+              Gateway {deviceStatus.status === 'ONLINE' ? 'online' : 'offline'}
             </span>
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-mono font-semibold border ${
-                deviceStatus.status === 'ONLINE'
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
-                  : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
-              }`}
-            >
-              Gateway: {deviceStatus.status}
+            <span className="status-tag px-2.5 py-1 text-xs font-semibold" data-tone="technical">
+              {cloudConfig.mode === 'LIVE_CLOUD' ? 'Live cloud mode' : 'Simulation mode'}
             </span>
           </div>
-          <p className="text-xs text-slate-600 dark:text-slate-300">
-            Architecture ready for future hardware: <strong>ESP32 Sensors → Local MQTT → Raspberry Pi 5 Gateway (Offline SQLite + AI) → HTTPS API</strong> · Last heartbeat {formatFullTimestamp(deviceStatus.last_heartbeat_at)} (Asia/Manila)
-          </p>
         </div>
-
-        {!isAdmin && (
-          <span className="rounded-xl bg-amber-500/15 border border-amber-500/30 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-200 shrink-0">
-            Role: {userRole} (Admin required to edit settings or inject scenarios)
-          </span>
-        )}
-      </div>
+        <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+          <div><dt className="text-xs text-[var(--muted)]">Last contact</dt><dd className="font-semibold">{formatFullTimestamp(deviceStatus.last_heartbeat_at)} PHT</dd></div>
+          <div><dt className="text-xs text-[var(--muted)]">Uplink</dt><dd className="font-semibold">{latestReading ? latestReading.connection_type === 'WIFI' ? 'Wi-Fi' : '4G LTE' : 'No reading'}</dd></div>
+          <div><dt className="text-xs text-[var(--muted)]">Battery</dt><dd className="font-semibold">{latestReading ? `${latestReading.power.battery_percent}% · ${latestReading.power.battery_voltage.toFixed(2)} V` : 'No reading'}</dd></div>
+          <div><dt className="text-xs text-[var(--muted)]">Firmware mode</dt><dd className="font-semibold">{deviceStatus.firmware_mode === 'GATEWAY_READY' ? 'Gateway ready' : 'Simulation'}</dd></div>
+        </dl>
+        <nav aria-label="Station tools" className="flex flex-wrap gap-2">
+          <a href="#station-calibration" className="secondary-action px-3 text-xs font-semibold">Calibration</a>
+          <a href="#station-assessment" className="secondary-action px-3 text-xs font-semibold">Site assessment</a>
+          <a href="#station-contacts" className="secondary-action px-3 text-xs font-semibold">Station contacts</a>
+          <a href="#staff-accounts" className="secondary-action px-3 text-xs font-semibold">Staff accounts</a>
+        </nav>
+      </section>
 
       {/* Top Row: Simulator & Calibration/Thresholds */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
         {/* Interactive Hardware Simulator */}
-        <section className="xl:col-span-6 rounded-2xl estuarine-glass p-5 space-y-5">
+        <section className="xl:col-span-6 rounded-2xl estuarine-glass p-4 sm:p-5 space-y-5">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <Zap className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
               <div>
-                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                <h3 className="section-heading">
                   Interactive Hardware Simulator
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -720,6 +780,14 @@ def flush_sqlite_queue(conn):
           {/* Uplink & Solar Options + Inject Button */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200/80 dark:border-teal-400/10">
             <div className="flex flex-wrap items-center gap-3 text-xs">
+              <label className="inline-flex items-center gap-1.5">
+                <span>Station</span>
+                <select aria-label="Simulator station" value={simStation} disabled={!isAdmin}
+                  onChange={(e) => setSimStation(getStationId(e.target.value) ?? STATIONS[0].id)}
+                  className="rounded-lg border border-[var(--field-line)] bg-[var(--surface)] px-2 py-1 text-xs">
+                  {STATIONS.map((station) => <option key={station.id} value={station.id}>{station.label}</option>)}
+                </select>
+              </label>
               <label className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
                 <span>Uplink:</span>
                 <select
@@ -749,7 +817,7 @@ def flush_sqlite_queue(conn):
               type="button"
               disabled={injecting || !isAdmin}
               onClick={() => void triggerSensorPacket()}
-              className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              className="primary-action inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Play className="h-3.5 w-3.5" />
               Inject ESP32 Packet
@@ -859,11 +927,11 @@ def flush_sqlite_queue(conn):
         </section>
 
         {/* Calibration Offsets & Alert Thresholds */}
-        <section className="xl:col-span-6 rounded-2xl estuarine-glass p-5 space-y-5">
+        <section id="station-calibration" className="xl:col-span-6 rounded-2xl estuarine-glass p-4 sm:p-5 space-y-5">
           <div className="flex items-center gap-2.5">
             <Sliders className="h-5 w-5 text-cyan-600 dark:text-cyan-400" />
             <div>
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              <h3 className="section-heading">
                 Probe Calibration & Alert Thresholds
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -1052,7 +1120,7 @@ def flush_sqlite_queue(conn):
                   `Offsets (pH ${calDraft.ph_offset >= 0 ? '+' : ''}${calDraft.ph_offset}, Sal ${calDraft.salinity_offset_ppt >= 0 ? '+' : ''}${calDraft.salinity_offset_ppt} ppt) and literature-backed thresholds saved.`
                 );
               }}
-              className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              className="primary-action rounded-xl px-4 py-2 text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Apply Calibration &amp; Thresholds
             </button>
@@ -1062,15 +1130,15 @@ def flush_sqlite_queue(conn):
 
       {/* Cloud Backend Integration & Firmware Schemas */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-        <section className="xl:col-span-5 rounded-2xl estuarine-glass p-5 space-y-4">
+        <section className="xl:col-span-5 rounded-2xl estuarine-glass p-4 sm:p-5 space-y-4">
           <div className="flex items-center gap-2.5">
             <Cloud className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
             <div>
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Supabase & LGU Webhook Integration
+              <h3 className="section-heading">
+                Supabase telemetry
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Switch from Simulation Mode to Live Cloud Hardware Telemetry
+                Connect your Supabase project to pull station records. For a local demo, leave this in Simulation Mode.
               </p>
             </div>
           </div>
@@ -1101,7 +1169,7 @@ def flush_sqlite_queue(conn):
                 htmlFor="sb-key"
                 className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
               >
-                Supabase Anon Key
+                Supabase publishable key
               </label>
               <input
                 id="sb-key"
@@ -1111,119 +1179,84 @@ def flush_sqlite_queue(conn):
                 onChange={(e) =>
                   setCloudDraft({ ...cloudDraft, supabaseAnonKey: e.target.value })
                 }
-                placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+                autoComplete="off"
+                placeholder="sb_publishable_…"
+                aria-describedby="supabase-key-help"
                 className="w-full rounded-lg border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#061217] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100 disabled:opacity-60"
               />
             </div>
 
-            <div>
-              <label
-                htmlFor="lgu-webhook"
-                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
-              >
-                LGU Webhook URL (SMS / Email / Discord / Slack Bridge)
-              </label>
-              <input
-                id="lgu-webhook"
-                type="url"
-                disabled={!isAdmin}
-                value={cloudDraft.lguWebhookUrl}
-                onChange={(e) =>
-                  setCloudDraft({ ...cloudDraft, lguWebhookUrl: e.target.value })
-                }
-                placeholder="https://hooks.example.org/lgu-menro-alert"
-                className="w-full rounded-lg border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#061217] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100 disabled:opacity-60"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="lgu-desk"
-                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
-              >
-                Designated LGU Personnel / Desk
-              </label>
-              <input
-                id="lgu-desk"
-                type="text"
-                disabled={!isAdmin}
-                value={cloudDraft.lguRecipientLabel}
-                onChange={(e) =>
-                  setCloudDraft({ ...cloudDraft, lguRecipientLabel: e.target.value })
-                }
-                className="w-full rounded-lg border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#061217] px-3 py-2 text-xs text-slate-900 dark:text-slate-100 disabled:opacity-60"
-              />
-            </div>
-
-            <div className="pt-2 flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={!isAdmin}
-                onClick={() => {
-                  const hasSb =
-                    cloudDraft.supabaseUrl.trim().startsWith('https://') &&
-                    cloudDraft.supabaseAnonKey.trim().length >= 20;
-                  const nextMode = hasSb ? 'LIVE_CLOUD' : 'SIMULATION';
-                  const updated = { ...cloudDraft, mode: nextMode as 'SIMULATION' | 'LIVE_CLOUD' };
-                  setCloudDraft(updated);
-                  onUpdateCloudConfig(updated);
-                  onNotifyToast(
-                    hasSb ? 'Live Cloud Mode Enabled' : 'Configuration Saved',
-                    hasSb
-                      ? 'Supabase endpoint active. Telemetry syncs automatically.'
-                      : 'Saved LGU settings in Simulation Mode (enter Supabase URL & Key for Live Cloud).'
-                  );
-                }}
-                className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-              >
-                Save & Activate Mode
+            <p id="supabase-key-help" className="text-xs text-[var(--muted)]">A legacy anon key also works. Use the project’s browser key.</p>
+            {cloudError && <p role="alert" className="text-xs font-semibold text-[var(--critical)]">{cloudError}</p>}
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" disabled={!isAdmin || checkingSupabase} onClick={() => void connectSupabase()}
+                className="primary-action px-4 text-xs font-semibold">
+                {checkingSupabase ? 'Checking connection…' : 'Connect Supabase'}
               </button>
-
-              <button
-                type="button"
-                disabled={!isAdmin}
-                onClick={() => void onSyncSupabase()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-teal-400/25 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-teal-950/60 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                Pull Live Telemetry
+              <button type="button" disabled={!isAdmin || checkingSupabase || cloudConfig.mode !== 'LIVE_CLOUD'}
+                onClick={() => void onSyncSupabase()} className="secondary-action px-3 text-xs font-semibold">
+                <RefreshCw className="h-3.5 w-3.5" /> Pull Live Telemetry
               </button>
-
               {cloudConfig.mode === 'LIVE_CLOUD' && (
-                <button
-                  type="button"
-                  disabled={!isAdmin}
+                <button type="button" disabled={checkingSupabase}
+                  className="secondary-action px-3 text-xs"
                   onClick={() => {
-                    const reverted = { ...cloudDraft, mode: 'SIMULATION' as const };
-                    setCloudDraft(reverted);
-                    onUpdateCloudConfig(reverted);
-                    onNotifyToast('Simulation Mode Active', 'Switched back to local coastal telemetry.');
-                  }}
-                  className="text-xs font-medium text-amber-600 dark:text-amber-400 underline ml-1 disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  Revert to Simulation
+                    setCloudDraft((draft) => ({ ...draft, mode: 'SIMULATION' }));
+                    onUpdateCloudConfig({ ...cloudConfig, mode: 'SIMULATION' });
+                    setCloudError(undefined);
+                  }}>
+                  Use Simulation Mode
                 </button>
               )}
             </div>
           </div>
+
+          <div className="space-y-2 border-t border-[var(--line)] pt-4">
+            <h4 className="text-sm font-semibold">Notify LGU by email and SMS</h4>
+            <p className="text-xs text-[var(--muted)]">Manage the recipients for each station under Station contacts. Email uses Gmail or Resend. SMS uses Twilio.</p>
+            <a href="#station-contacts" className="secondary-action px-3 text-xs font-semibold">Open station contacts</a>
+          </div>
+
+          <details className="border-t border-[var(--line)] pt-4">
+            <summary className="cursor-pointer text-sm font-semibold">Optional simulator webhook</summary>
+            <div className="mt-3 space-y-3">
+              <p id="lgu-webhook-help" className="text-xs text-[var(--muted)]">Use an HTTPS webhook from the receiving service if you want simulator alerts forwarded there. Gmail addresses for alert delivery belong in Station contacts.</p>
+              <div>
+                <label htmlFor="lgu-webhook" className="mb-1 block text-xs font-semibold">Webhook URL</label>
+                <input id="lgu-webhook" type="url" disabled={!isAdmin} value={cloudDraft.lguWebhookUrl}
+                  onChange={(event) => { setCloudDraft({ ...cloudDraft, lguWebhookUrl: event.target.value }); setWebhookError(undefined); }}
+                  placeholder="https://hooks.example.org/lgu-alert" aria-describedby="lgu-webhook-help"
+                  aria-invalid={Boolean(webhookError)}
+                  className="w-full rounded-lg border border-[var(--field-line)] bg-[var(--surface)] px-3 py-2.5 text-sm" />
+              </div>
+              <div>
+                <label htmlFor="lgu-desk" className="mb-1 block text-xs font-semibold">Receiving desk label</label>
+                <input id="lgu-desk" type="text" disabled={!isAdmin} value={cloudDraft.lguRecipientLabel}
+                  onChange={(event) => setCloudDraft({ ...cloudDraft, lguRecipientLabel: event.target.value })}
+                  className="w-full rounded-lg border border-[var(--field-line)] bg-[var(--surface)] px-3 py-2.5 text-sm" />
+              </div>
+              {webhookError && <p role="alert" className="text-xs font-semibold text-[var(--critical)]">{webhookError}</p>}
+              <button type="button" disabled={!isAdmin} className="secondary-action px-3 text-xs font-semibold" onClick={saveWebhook}>Save webhook settings</button>
+            </div>
+          </details>
         </section>
 
         {/* Copy-Ready SQL Schema & JSON Payload / Firmware Reference */}
-        <section className="xl:col-span-7 rounded-2xl estuarine-glass p-5 space-y-4">
+        <section className="xl:col-span-7 rounded-2xl estuarine-glass p-4 sm:p-5 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <Database className="h-5 w-5 text-cyan-600 dark:text-cyan-400" />
               <div>
-                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Database SQL & Firmware Payload Schemas
+                <h3 className="section-heading">
+                  Demo SQL & gateway examples
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Run the SQL schema in Supabase SQL Editor, then flash ESP32 & RPi 5 scripts
+                  The SQL below is for a demo database and grants public read and write access. The firmware examples send readings to the RhizoGuard gateway API.
                 </p>
               </div>
             </div>
 
-            <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 dark:bg-[#061217] p-1 border border-slate-300/80 dark:border-teal-400/15">
+            <div className="segmented-control" role="group" aria-label="Firmware examples">
               {(
                 [
                   { id: 'json', label: 'JSON Schema' },
@@ -1235,11 +1268,8 @@ def flush_sqlite_queue(conn):
                   key={t.id}
                   type="button"
                   onClick={() => setFirmwareTab(t.id)}
-                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
-                    firmwareTab === t.id
-                      ? 'bg-white dark:bg-emerald-600 text-slate-900 dark:text-white'
-                      : 'text-slate-600 dark:text-slate-300'
-                  }`}
+                  aria-pressed={firmwareTab === t.id}
+                  className="control-option px-2.5 text-xs font-semibold"
                 >
                   {t.label}
                 </button>
@@ -1318,29 +1348,28 @@ def flush_sqlite_queue(conn):
         </section>
       </div>
 
-      {/* AI Agent & Model Integration Bridge (GPT Astra & Claude Opus 5.5) */}
-      <section className="rounded-2xl estuarine-glass p-5 space-y-5">
+      {/* Site assessment */}
+      <section id="station-assessment" className="rounded-2xl estuarine-glass p-4 sm:p-5 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           <div className="flex items-start gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
               <Bot className="h-5 w-5" />
             </div>
             <div>
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                AI Model &amp; Agent Integration (GPT Astra &amp; Claude Opus 5.5)
+              <h3 className="section-heading">
+                Site assessment
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                Connect external AI models via server-side API proxy, OpenAPI 3.1 Actions, or Model Context Protocol (MCP). Configure <code className="font-mono">OPENAI_API_KEY</code> or <code className="font-mono">ANTHROPIC_API_KEY</code> in server environment Secrets.
+                Summarize recent water readings and recorded sightings with RhizoGuard’s built-in rules.
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {(aiCaps?.providers ?? [
-              { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', model: 'gemini-4-hydrogen', configured: false },
-              { id: 'gpt-astra', label: 'GPT Astra', model: 'gpt-astra', configured: false },
-              { id: 'claude-opus-5.5', label: 'Claude Opus 5.5', model: 'claude-opus-5-5', configured: false },
-            ]).map((prov) => (
+            <span className="status-tag inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold">
+              <CircleCheck className="h-3.5 w-3.5" /> Built-in analysis available
+            </span>
+            {cloudProviders.map((prov) => (
               <span
                 key={prov.id}
                 className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold border whitespace-nowrap ${
@@ -1362,38 +1391,30 @@ def flush_sqlite_queue(conn):
 
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
           {/* Left: Live Site Assessment Runner */}
-          <div className="xl:col-span-5 rounded-xl border border-emerald-900/10 dark:border-teal-400/15 bg-white/70 dark:bg-[#07171C]/80 p-4 space-y-4">
+          <div className={`rounded-xl border border-emerald-900/10 dark:border-teal-400/15 bg-white/70 dark:bg-[#07171C]/80 p-4 space-y-4 ${showCloudTools ? 'xl:col-span-5' : 'xl:col-span-12'}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                Test Live Diagnostic Proxy
+                Water conditions and sightings
               </span>
+              {cloudProviders.length > 0 && (
               <div
                 role="group"
                 aria-label="Target AI model"
-                className="inline-flex items-center rounded-lg border border-slate-300 dark:border-teal-400/20 bg-white dark:bg-[#0E262E] p-0.5"
+                className="segmented-control"
               >
-                {(
-                  [
-                    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
-                    { id: 'gpt-astra', label: 'GPT Astra' },
-                    { id: 'claude-opus-5.5', label: 'Claude Opus 5.5' },
-                    { id: 'auto', label: 'Auto' },
-                  ] as const
-                ).map((item) => (
+                {[{ id: 'local', label: 'Built-in analysis' } as const, ...cloudProviders].map((item) => (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => setSelectedAiProvider(item.id)}
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                      selectedAiProvider === item.id
-                        ? 'bg-emerald-600 text-white'
-                        : 'text-slate-600 dark:text-slate-300'
-                    }`}
+                    aria-pressed={selectedAiProvider === item.id}
+                    className="control-option px-2.5 text-xs font-semibold"
                   >
                     {item.label}
                   </button>
                 ))}
               </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -1401,12 +1422,13 @@ def flush_sqlite_queue(conn):
                 type="button"
                 disabled={aiRunning}
                 onClick={() => void handleRunSiteAssessment()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60 transition-colors whitespace-nowrap"
+                className="primary-action inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold disabled:opacity-60 whitespace-nowrap"
               >
                 <Sparkles className="h-3.5 w-3.5 shrink-0" />
                 {aiRunning ? 'Running Assessment...' : 'Run Site Assessment'}
               </button>
 
+              {showCloudTools && (
               <button
                 type="button"
                 onClick={() => void handleTestMcpTools()}
@@ -1415,13 +1437,14 @@ def flush_sqlite_queue(conn):
                 <Terminal className="h-3.5 w-3.5 shrink-0" />
                 Test MCP tools/list
               </button>
+              )}
             </div>
 
             {aiReport ? (
               <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3.5 space-y-2 text-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-emerald-700 dark:text-emerald-300">
-                    {aiReport.provider === 'gemini-4-hydrogen'
+                    {aiReport.provider === 'local' ? 'Built-in analysis' : aiReport.provider === 'gemini-4-hydrogen'
                       ? 'Gemini 4 Hydrogen'
                       : aiReport.provider === 'claude-opus-5.5'
                         ? 'Claude Opus 5.5'
@@ -1451,7 +1474,7 @@ def flush_sqlite_queue(conn):
               </div>
             ) : (
               <div className="rounded-xl border border-dashed border-slate-300 dark:border-teal-400/20 p-3.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Click <strong>Run Site Assessment</strong> to inspect the live hydrology &amp; vision synthesis from <code className="font-mono">/api/ai/analyze</code>, or click <strong>Test MCP tools/list</strong> to verify Claude Opus 5.5 &amp; GPT Astra tool definitions.
+                Run a site assessment to review water readings, sightings, and suggested field checks.
               </div>
             )}
 
@@ -1462,121 +1485,121 @@ def flush_sqlite_queue(conn):
             )}
           </div>
 
-          {/* Right: Copy-Ready Agent Integration Manifests */}
-          <div className="xl:col-span-7 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 dark:bg-[#061217] p-1 border border-slate-300/80 dark:border-teal-400/15">
-                {(
-                  [
-                    { id: 'gpt-astra', label: 'GPT Astra Tools' },
-                    { id: 'claude-opus', label: 'Claude Opus 5.5 / MCP' },
-                    { id: 'openapi', label: 'OpenAPI 3.1' },
-                  ] as const
-                ).map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setAiTab(t.id)}
-                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                      aiTab === t.id
-                        ? 'bg-white dark:bg-emerald-600 text-slate-900 dark:text-white'
-                        : 'text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </div>
+          {showCloudTools && (
+            <div className="xl:col-span-7 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="segmented-control" role="group" aria-label="API tool formats">
+                  {(
+                    [
+                      { id: 'gpt-astra', label: 'OpenAI Tools' },
+                      { id: 'claude-opus', label: 'Claude Opus 5.5 / MCP' },
+                      { id: 'openapi', label: 'OpenAPI 3.1' },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setAiTab(t.id)}
+                      aria-pressed={aiTab === t.id}
+                      className="control-option px-2.5 text-xs font-semibold"
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  const snippet =
-                    aiTab === 'gpt-astra'
-                      ? JSON.stringify(
-                          {
-                            model: agentManifest?.models.gpt_astra ?? 'gpt-astra',
-                            tools: agentManifest?.openai_tools ?? [],
-                          },
-                          null,
-                          2
-                        )
-                      : aiTab === 'claude-opus'
+                <button
+                  type="button"
+                  onClick={() => {
+                    const snippet =
+                      aiTab === 'gpt-astra'
                         ? JSON.stringify(
                             {
-                              model: agentManifest?.models.claude_opus_5_5 ?? 'claude-opus-5-5',
-                              mcp: agentManifest?.mcp ?? { endpoint: '/api/ai/mcp' },
-                              tools: agentManifest?.anthropic_tools ?? [],
+                              model: agentManifest?.models.gpt_astra ?? 'gpt-6.1-terra',
+                              tools: agentManifest?.openai_tools ?? [],
                             },
                             null,
                             2
                           )
-                        : `${window.location.origin}/api/openapi.json`;
-                  void handleCopy('ai-manifest', snippet);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-teal-400/25 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-teal-950/60 whitespace-nowrap"
-              >
-                {copiedId === 'ai-manifest' ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-500" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-                Copy Integration Config
-              </button>
-            </div>
-
-            <div className="rounded-xl border border-slate-200 dark:border-teal-400/15 bg-slate-950 text-slate-100 overflow-hidden">
-              <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-800 bg-slate-900/90 text-xs font-mono text-emerald-300">
-                <span>
-                  {aiTab === 'gpt-astra'
-                    ? 'openai_gpt_astra_tools.json'
-                    : aiTab === 'claude-opus'
-                      ? 'claude_opus_5_5_mcp_and_tools.json'
-                      : 'openapi_endpoints.txt'}
-                </span>
-                <span className="text-slate-400">6 Agent Tools · 3 MCP Resources</span>
+                        : aiTab === 'claude-opus'
+                          ? JSON.stringify(
+                              {
+                                model: agentManifest?.models.claude_opus_5_5 ?? 'claude-opus-5-5',
+                                mcp: agentManifest?.mcp ?? { endpoint: '/api/ai/mcp' },
+                                tools: agentManifest?.anthropic_tools ?? [],
+                              },
+                              null,
+                              2
+                            )
+                          : `${window.location.origin}/api/openapi.json`;
+                    void handleCopy('ai-manifest', snippet);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-teal-400/25 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-teal-950/60 whitespace-nowrap"
+                >
+                  {copiedId === 'ai-manifest' ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  Copy Integration Config
+                </button>
               </div>
-              <pre className="p-3.5 text-[11px] font-mono leading-relaxed overflow-x-auto max-h-[260px]">
-                {aiTab === 'gpt-astra'
-                  ? JSON.stringify(
-                      {
-                        model: agentManifest?.models.gpt_astra ?? 'gpt-astra',
-                        endpoint: '/api/ai/analyze',
-                        tools: agentManifest?.openai_tools ?? [],
-                      },
-                      null,
-                      2
-                    )
-                  : aiTab === 'claude-opus'
+
+              <div className="rounded-xl border border-slate-200 dark:border-teal-400/15 bg-slate-950 text-slate-100 overflow-hidden">
+                <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-800 bg-slate-900/90 text-xs font-mono text-emerald-300">
+                  <span>
+                    {aiTab === 'gpt-astra'
+                      ? 'openai_gpt_astra_tools.json'
+                      : aiTab === 'claude-opus'
+                        ? 'claude_opus_5_5_mcp_and_tools.json'
+                        : 'openapi_endpoints.txt'}
+                  </span>
+                  <span className="text-slate-400">6 Agent Tools · 3 MCP Resources</span>
+                </div>
+                <pre className="p-3.5 text-[11px] font-mono leading-relaxed overflow-x-auto max-h-[260px]">
+                  {aiTab === 'gpt-astra'
                     ? JSON.stringify(
                         {
-                          model: agentManifest?.models.claude_opus_5_5 ?? 'claude-opus-5-5',
-                          mcp: agentManifest?.mcp ?? {
-                            protocol_version: '2024-11-05',
-                            endpoint: '/api/ai/mcp',
-                          },
-                          tools: agentManifest?.anthropic_tools ?? [],
+                          model: agentManifest?.models.gpt_astra ?? 'gpt-6.1-terra',
+                          endpoint: '/api/ai/analyze',
+                          tools: agentManifest?.openai_tools ?? [],
                         },
                         null,
                         2
                       )
-                    : `# OpenAPI 3.1 Spec (Import into GPT Astra Actions)\nGET ${typeof window !== 'undefined' ? window.location.origin : ''}/api/openapi.json\n\n# Model Context Protocol (MCP JSON-RPC 2.0 for Claude Opus 5.5)\nPOST ${typeof window !== 'undefined' ? window.location.origin : ''}/api/ai/mcp\n\n# Unified Site Context Snapshot\nGET ${typeof window !== 'undefined' ? window.location.origin : ''}/api/ai/context\n\n# AI Diagnostic Synthesis Proxy (GPT Astra / Claude Opus 5.5)\nPOST ${typeof window !== 'undefined' ? window.location.origin : ''}/api/ai/analyze`}
-              </pre>
+                    : aiTab === 'claude-opus'
+                      ? JSON.stringify(
+                          {
+                            model: agentManifest?.models.claude_opus_5_5 ?? 'claude-opus-5-5',
+                            mcp: agentManifest?.mcp ?? {
+                              protocol_version: '2024-11-05',
+                              endpoint: '/api/ai/mcp',
+                            },
+                            tools: agentManifest?.anthropic_tools ?? [],
+                          },
+                          null,
+                          2
+                        )
+                      : `# OpenAPI 3.1 Spec (Import into GPT Astra Actions)\nGET ${typeof window !== 'undefined' ? window.location.origin : ''}/api/openapi.json\n\n# Model Context Protocol (MCP JSON-RPC 2.0 for Claude Opus 5.5)\nPOST ${typeof window !== 'undefined' ? window.location.origin : ''}/api/ai/mcp\n\n# Unified Site Context Snapshot\nGET ${typeof window !== 'undefined' ? window.location.origin : ''}/api/ai/context\n\n# AI Diagnostic Synthesis Proxy (GPT Astra / Claude Opus 5.5)\nPOST ${typeof window !== 'undefined' ? window.location.origin : ''}/api/ai/analyze`}
+                </pre>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </section>
 
-      {/* Admin Access Control: Registered Accounts, Role Hierarchy & Passcode Management */}
-      <section className="rounded-2xl estuarine-glass p-5 space-y-5">
+      {isAdmin && <StationContactsPanel />}
+
+      {/* Staff accounts and access */}
+      <section id="staff-accounts" tabIndex={-1} className="rounded-2xl estuarine-glass p-4 sm:p-5 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div className="flex items-start gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
               <Users className="h-5 w-5" />
             </div>
             <div>
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Registered Accounts &amp; Role Hierarchy
+              <h3 className="section-heading">
+                Staff accounts &amp; access
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                 Manage LGU Admin and Ranger (<code className="font-mono">PERSONNEL</code>) accounts for Tawsan Mangrove Forest Ecopark conservation &amp; patrol operations.
@@ -1590,12 +1613,13 @@ def flush_sqlite_queue(conn):
 
         {/* Account Directory */}
         {accounts.length > 0 ? (
-          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-teal-400/20">
-            <table className="w-full text-left text-xs">
+          <div className="table-scroll" tabIndex={0} role="region" aria-label="Scrollable staff accounts">
+            <table className="field-table">
               <thead className="bg-slate-50 dark:bg-[#07171C] text-slate-500 dark:text-slate-400 uppercase tracking-wider text-[11px]">
                 <tr>
                   <th className="px-3.5 py-2.5">Name</th>
                   <th className="px-3.5 py-2.5">Email / Username</th>
+                  <th className="px-3.5 py-2.5">Station ID</th>
                   <th className="px-3.5 py-2.5">Created</th>
                   <th className="px-3.5 py-2.5">Access Role</th>
                 </tr>
@@ -1604,11 +1628,13 @@ def flush_sqlite_queue(conn):
                 {accounts.map((acc) => (
                   <tr key={acc.id}>
                     <td className="px-3.5 py-2.5 font-semibold text-slate-900 dark:text-slate-100">
-                      {acc.displayName}
+                      <p>{acc.displayName}</p>
+                      <button type="button" className="secondary-action mt-1 px-2 text-xs" onClick={() => setEditingContacts(acc)} aria-label={'Edit contacts for ' + acc.displayName}>Edit contacts</button>
                     </td>
                     <td className="px-3.5 py-2.5 font-mono text-slate-600 dark:text-slate-300">
                       {acc.username}
                     </td>
+                    <td className="px-3.5 py-2.5 font-mono">{acc.stationId ?? 'Unassigned'}</td>
                     <td className="px-3.5 py-2.5 text-slate-500 dark:text-slate-400">
                       {formatFullTimestamp(acc.createdAt)}
                     </td>
@@ -1635,6 +1661,16 @@ def flush_sqlite_queue(conn):
           </div>
         )}
 
+        {editingContacts && (
+          <NotificationContactsDialog account={editingContacts} onClose={() => setEditingContacts(null)}
+            onSaved={(stationId) => {
+              setAccounts((current) => current.map((account) => account.id === editingContacts.id ? { ...account, stationId } : account));
+              onAccountStationChanged(editingContacts.username, stationId);
+              onNotifyToast('Contacts saved', 'Updated notification contacts for ' + editingContacts.displayName + '.');
+              setEditingContacts(null);
+            }} />
+        )}
+
         {/* Admin: Create Team Account (Admin & Ranger only) */}
         <form
           onSubmit={(e) => void handleCreateTeamAccount(e)}
@@ -1644,6 +1680,7 @@ def flush_sqlite_queue(conn):
             <UserPlus className="h-4 w-4 text-emerald-500" />
             Add Team Account (Admin &amp; Ranger Provisioning)
           </div>
+          <AccountContactFields value={newAccContacts} onChange={setNewAccContacts} disabled={!isAdmin || creatingAccount} />
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
             <input
               type="text"
@@ -1689,7 +1726,7 @@ def flush_sqlite_queue(conn):
               <button
                 type="submit"
                 disabled={!isAdmin || creatingAccount}
-                className="inline-flex items-center justify-center rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 whitespace-nowrap"
+                className="primary-action inline-flex items-center justify-center rounded-lg px-3.5 py-2 text-xs font-semibold disabled:opacity-50 whitespace-nowrap"
               >
                 {creatingAccount ? 'Adding...' : 'Add'}
               </button>
@@ -1753,11 +1790,11 @@ def flush_sqlite_queue(conn):
       {/* Admin Session Access Audit Logs (Log Ins & Log Outs with Date + Timestamp) */}
       <section
         aria-label="Session Access Audit Logs"
-        className="rounded-2xl estuarine-glass p-5 space-y-4"
+        className="rounded-2xl estuarine-glass p-4 sm:p-5 space-y-4"
       >
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
           <div>
-            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            <h3 className="section-heading">
               Session Access Audit Logs (Log Ins &amp; Log Outs)
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
@@ -1802,8 +1839,8 @@ def flush_sqlite_queue(conn):
             No {authAuditFilter === 'LOGINS' ? 'log in' : authAuditFilter === 'LOGOUTS' ? 'log out' : 'session'} events recorded yet. Events appear automatically whenever an Admin or Ranger signs in or out.
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-teal-400/20">
-            <table className="w-full text-left text-xs">
+          <div className="table-scroll" tabIndex={0} role="region" aria-label="Scrollable station audit log">
+            <table className="field-table">
               <thead className="bg-slate-50 dark:bg-[#07171C] text-slate-500 dark:text-slate-400 uppercase tracking-wider text-[11px]">
                 <tr>
                   <th className="px-3.5 py-2.5">Date (PHT)</th>

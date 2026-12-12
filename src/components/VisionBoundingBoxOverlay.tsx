@@ -9,6 +9,7 @@ interface VisionBoundingBoxOverlayProps {
   status: MangroveHealthStatus;
   detections: DetectionBox[];
   showBoxes: boolean;
+  fit?: 'cover' | 'contain';
   className?: string;
 }
 
@@ -21,29 +22,29 @@ function getBoxStrokeColor(label: string, status: MangroveHealthStatus): string 
     lower.includes('broken') ||
     lower.includes('vessel')
   ) {
-    return '#EF4444';
+    return '#ff7880';
   }
   if (lower.includes('healthy') || lower.includes('prop_root_network')) {
-    return '#10B981';
+    return '#61edb8';
   }
   if (
     lower.includes('discolor') ||
     lower.includes('loss') ||
     lower.includes('change')
   ) {
-    return '#F59E0B';
+    return '#ffcd74';
   }
   if (status === 'HUMAN_PRESENCE' || status === 'PHYSICAL_DAMAGE') {
-    return '#EF4444';
+    return '#ff7880';
   }
   if (
     status === 'LEAF_DISCOLORATION' ||
     status === 'LEAF_LOSS' ||
     status === 'CANOPY_CHANGE'
   ) {
-    return '#F59E0B';
+    return '#ffcd74';
   }
-  return '#10B981';
+  return '#61edb8';
 }
 
 export const VisionBoundingBoxOverlay: React.FC<VisionBoundingBoxOverlayProps> = ({
@@ -52,23 +53,20 @@ export const VisionBoundingBoxOverlay: React.FC<VisionBoundingBoxOverlayProps> =
   status,
   detections,
   showBoxes,
+  fit = 'cover',
   className = '',
 }) => {
-  const [imgError, setImgError] = useState(false);
+  const [failedUrl, setFailedUrl] = useState<string>();
+  const [imageSize, setImageSize] = useState<{ url: string; ratio: number }>();
+  const ratio = imageSize?.url === imageUrl ? imageSize.ratio : 4 / 3;
+  const sizeByWidth = fit === 'contain' ? ratio >= 4 / 3 : ratio < 4 / 3;
+  const hasImage = Boolean(imageUrl) && failedUrl !== imageUrl;
 
   return (
     <div
-      className={`relative w-full aspect-[4/3] overflow-hidden rounded-xl bg-slate-900 ${className}`}
+      className={`vision-photo relative w-full aspect-[4/3] overflow-hidden rounded-xl ${className}`}
     >
-      {!imgError && imageUrl ? (
-        <img
-          src={imageUrl}
-          alt={alt}
-          referrerPolicy="no-referrer"
-          onError={() => setImgError(true)}
-          className="h-full w-full object-cover"
-        />
-      ) : (
+      {!hasImage && (
         <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-[#061217] via-[#0D2129] to-[#0A2E2A] p-6 text-center">
           <Camera className="h-10 w-10 text-teal-400/70 mb-2" />
           <p className="text-sm font-medium text-slate-200">
@@ -80,11 +78,30 @@ export const VisionBoundingBoxOverlay: React.FC<VisionBoundingBoxOverlayProps> =
         </div>
       )}
 
-      {showBoxes && detections.length > 0 && (
+      <div
+        className="absolute top-1/2 left-1/2 -translate-1/2"
+        style={{ aspectRatio: ratio, width: sizeByWidth ? '100%' : undefined, height: sizeByWidth ? undefined : '100%' }}
+      >
+        {hasImage && (
+          <img
+            src={imageUrl}
+            alt={alt}
+            referrerPolicy="no-referrer"
+            onError={() => setFailedUrl(imageUrl)}
+            onLoad={({ currentTarget }) => {
+              if (currentTarget.naturalHeight) {
+                setImageSize({ url: imageUrl, ratio: currentTarget.naturalWidth / currentTarget.naturalHeight });
+              }
+            }}
+            className="block h-full w-full"
+          />
+        )}
+        {showBoxes && hasImage && detections.length > 0 && (
         <svg
           viewBox="0 0 640 480"
           preserveAspectRatio="none"
           className="pointer-events-none absolute inset-0 h-full w-full"
+          role="img"
           aria-label="AI Detection Bounding Boxes"
         >
           {detections.map((det, idx) => {
@@ -94,10 +111,13 @@ export const VisionBoundingBoxOverlay: React.FC<VisionBoundingBoxOverlayProps> =
             const stroke = getBoxStrokeColor(det.label, status);
             const labelText = `${det.label} ${Math.round(det.confidence * 100)}%`;
             const pillWidth = Math.min(260, Math.max(115, labelText.length * 7.8 + 16));
-            const labelY = y1 >= 26 ? y1 - 24 : y1 + 4;
+            const labelX = Math.max(0, Math.min(x1, 640 - pillWidth));
+            const labelY = Math.min(456, y1 >= 26 ? y1 - 24 : y1 + 4);
 
             return (
               <g key={`${det.label}-${idx}`}>
+                <rect x={x1} y={y1} width={width} height={height} rx="4"
+                  fill="none" stroke="#081615" strokeWidth="5" vectorEffect="non-scaling-stroke" />
                 <rect
                   x={x1}
                   y={y1}
@@ -106,7 +126,8 @@ export const VisionBoundingBoxOverlay: React.FC<VisionBoundingBoxOverlayProps> =
                   fill={stroke}
                   fillOpacity="0.10"
                   stroke={stroke}
-                  strokeWidth="3"
+                  strokeWidth="2.25"
+                  vectorEffect="non-scaling-stroke"
                   rx="4"
                 />
                 {/* Corner reticle ticks */}
@@ -118,16 +139,17 @@ export const VisionBoundingBoxOverlay: React.FC<VisionBoundingBoxOverlayProps> =
                   strokeWidth="2"
                 />
                 <rect
-                  x={x1}
+                  x={labelX}
                   y={labelY}
                   width={pillWidth}
                   height="22"
                   rx="4"
-                  fill={stroke}
-                  fillOpacity="0.92"
+                  fill="#081615"
+                  stroke={stroke}
+                  strokeWidth="1.5"
                 />
                 <text
-                  x={x1 + 8}
+                  x={labelX + 8}
                   y={labelY + 15}
                   fill="#FFFFFF"
                   fontSize="12"
@@ -140,7 +162,8 @@ export const VisionBoundingBoxOverlay: React.FC<VisionBoundingBoxOverlayProps> =
             );
           })}
         </svg>
-      )}
+        )}
+      </div>
     </div>
   );
 };

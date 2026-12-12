@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { DashboardDialog } from './DashboardDialog';
 import {
   AlertTriangle,
   Camera,
@@ -9,12 +10,13 @@ import {
   EyeOff,
   ImagePlus,
   Leaf,
-  Loader2,
   Pencil,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
+  UserRound,
   X,
 } from 'lucide-react';
 import type { DashboardViewMode } from '../services/dataService';
@@ -23,15 +25,17 @@ import {
   deletePlantCapture,
   type PhotoPredictionPreview,
   runAiAssessment,
+  rescanSightingPeople,
   updatePlantCapture,
   uploadPlantPhoto,
 } from '../services/aiClient';
 import { VISION_IMAGE_PATHS } from '../services/seedData';
 import type {
   AiAnalysisResult,
-  AiProviderTarget,
+  AlertThresholds,
   AuditLogEntry,
   IncidentAlert,
+  SensorReading,
   UserRole,
   VerificationStatus,
   VisionCapture,
@@ -46,9 +50,19 @@ import {
   getRecommendedAction,
 } from '../utils/telemetryLogic';
 import { VisionBoundingBoxOverlay } from './VisionBoundingBoxOverlay';
+import { WaterConditionAssessment } from './WaterConditionAssessment';
+import { latestWaterReading } from '../utils/waterAssessment';
+import { isPersonBox } from '../utils/personScan';
 
 interface VisionMonitorViewProps {
   captures: VisionCapture[];
+  alerts: IncidentAlert[];
+  uploadRequested: boolean;
+  onUploadRequestHandled: () => void;
+  readings: SensorReading[];
+  thresholds: AlertThresholds;
+  simulation: boolean;
+  accountStationId?: string;
   selectedCapture: VisionCapture | null;
   viewMode: DashboardViewMode;
   userRole: UserRole;
@@ -69,9 +83,9 @@ interface VisionMonitorViewProps {
 
 const FILTER_TABS: Array<{ id: VisionCategoryFilter; fieldLabel: string; engineerLabel: string }> = [
   { id: 'ALL', fieldLabel: 'All Photos', engineerLabel: 'All Captures' },
-  { id: 'CANOPY_HEALTH', fieldLabel: 'Leaf & Tree Health', engineerLabel: 'Canopy & Leaf Health' },
+  { id: 'CANOPY_HEALTH', fieldLabel: 'Leaf health', engineerLabel: 'Canopy & Leaf Health' },
   { id: 'HUMAN_PRESENCE', fieldLabel: 'Human Activity', engineerLabel: 'Human Presence' },
-  { id: 'PHYSICAL_DAMAGE', fieldLabel: 'Broken Branches', engineerLabel: 'Physical Damage' },
+  { id: 'PHYSICAL_DAMAGE', fieldLabel: 'Physical damage', engineerLabel: 'Physical Damage' },
 ];
 
 const VERIFICATION_OPTIONS: Array<{ value: VerificationStatus; fieldLabel: string }> = [
@@ -94,8 +108,8 @@ function resizeImageFileToDataUrl(file: File): Promise<string> {
       const img = new Image();
       img.onerror = () => reject(new Error('Unsupported or corrupted image file.'));
       img.onload = () => {
-        const maxWidth = 880;
-        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const maxDimension = 880;
+        const scale = Math.min(1, maxDimension / Math.max(img.width, img.height));
         const w = Math.max(1, Math.round(img.width * scale));
         const h = Math.max(1, Math.round(img.height * scale));
         const canvas = document.createElement('canvas');
@@ -115,8 +129,58 @@ function resizeImageFileToDataUrl(file: File): Promise<string> {
   });
 }
 
+function PhotoAssessmentSummary({ result }: { result: PhotoPredictionPreview }) {
+  const healthy = result.predictedCondition === 'HEALTHY';
+  const percentage = (value: number | undefined) => value === undefined ? '—' : `${Math.round(value * 100)}%`;
+  const metrics = [
+    { label: 'Discoloration', value: percentage(result.discolorationScore) },
+    { label: 'Estimated leaves', value: result.leafCount ?? '—' },
+    { label: 'Canopy coverage', value: result.canopyCoveragePct === undefined ? '—' : `${result.canopyCoveragePct}%` },
+  ];
+
+  return (
+    <section className="estuarine-glass p-4 space-y-3" aria-label="Automatic photo assessment" aria-live="polite">
+      <div className="flex flex-wrap items-center gap-2">
+        <strong className={`status-tag rounded-full px-2.5 py-1 text-xs ${healthy ? '' : 'text-amber-800 dark:text-amber-200'}`} data-tone={healthy ? undefined : 'warning'}>
+          {healthy ? 'Healthy' : 'Unhealthy'}
+        </strong>
+        {result.mangroveStatus && <span className="text-sm font-semibold">{formatHealthStatusLabel(result.mangroveStatus)}</span>}
+      </div>
+      <p className="text-sm text-[var(--muted)]">{result.aiAnalysis?.summary}</p>
+      <p className="flex items-center gap-2 text-sm">
+        <UserRound className="h-4 w-4 shrink-0" />
+        {result.humanDetected ? 'Person detected · verify activity' : result.personScan ? 'No person detected' : 'Person detection unavailable for this preview'}
+      </p>
+      <dl className="grid grid-cols-1 min-[420px]:grid-cols-3 gap-2">
+        {metrics.map(({ label, value }) => (
+          <div key={label} className="rounded-lg bg-[var(--surface-alt)] px-3 py-2">
+            <dt className="text-xs text-[var(--muted)]">{label}</dt>
+            <dd className="font-mono text-sm font-semibold">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      {Boolean(result.aiAnalysis?.recommended_actions.length) && (
+        <div>
+          <h4 className="text-sm font-semibold">Recommendations</h4>
+          <ul className="list-disc pl-5 mt-1 space-y-1 text-sm text-[var(--muted)]">
+            {result.aiAnalysis?.recommended_actions.map((action) => <li key={action}>{action}</li>)}
+          </ul>
+        </div>
+      )}
+      <p className="text-xs text-[var(--muted)]">Photo estimates for ranger review.</p>
+    </section>
+  );
+}
+
 export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
   captures,
+  alerts,
+  uploadRequested,
+  onUploadRequestHandled,
+  readings,
+  thresholds,
+  simulation,
+  accountStationId,
   selectedCapture,
   viewMode,
   userRole,
@@ -127,11 +191,16 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
   onDeleteCapture,
 }) => {
   const [activeFilter, setActiveFilter] = useState<VisionCategoryFilter>('ALL');
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [modalShowBoxes, setModalShowBoxes] = useState(true);
+  const [zoom, setZoom] = useState(1);
+  const linkedAlerts = selectedCapture ? alerts.filter((alert) => alert.capture_id === selectedCapture.id) : [];
+  useEffect(() => setZoom(1), [selectedCapture?.id]);
   const [showRawOutput, setShowRawOutput] = useState(false);
   const [notesDraft, setNotesDraft] = useState('');
-  const [aiProvider, setAiProvider] = useState<AiProviderTarget>('gemini-4-hydrogen');
   const [aiLoading, setAiLoading] = useState(false);
+  const [scanningPeople, setScanningPeople] = useState<string | null>(null);
+  const [personScanError, setPersonScanError] = useState<{ id: string; text: string } | null>(null);
   const [aiResult, setAiResult] = useState<AiAnalysisResult | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
 
@@ -139,9 +208,9 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [uploadImageUrl, setUploadImageUrl] = useState<string>(VISION_IMAGE_PATHS.HEALTHY);
   const [uploadNotes, setUploadNotes] = useState('');
-  const [uploadAiProvider, setUploadAiProvider] = useState<AiProviderTarget>('auto');
   const [uploadPrediction, setUploadPrediction] = useState<PhotoPredictionPreview | null>(null);
   const [predictingUpload, setPredictingUpload] = useState(false);
+  const [readingUploadPhoto, setReadingUploadPhoto] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const predictionSeqRef = useRef(0);
@@ -153,8 +222,12 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
     'LEAF_DISCOLORATION' | 'LEAF_LOSS' | 'PHYSICAL_DAMAGE' | 'CANOPY_CHANGE'
   >('LEAF_DISCOLORATION');
   const [editImageUrl, setEditImageUrl] = useState<string>('');
+  const [editPrediction, setEditPrediction] = useState<{ imageUrl: string; result: PhotoPredictionPreview } | null>(null);
+  const [editConditionChanged, setEditConditionChanged] = useState(false);
+  const [readingEditPhoto, setReadingEditPhoto] = useState(false);
+  const replacingEditPhoto = Boolean(editingCapture && editImageUrl !== editingCapture.image_url);
+  const replacementPrediction = editPrediction?.imageUrl === editImageUrl ? editPrediction.result : null;
   const [editNotes, setEditNotes] = useState('');
-  const [editAiProvider, setEditAiProvider] = useState<AiProviderTarget>('auto');
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
@@ -166,9 +239,10 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
   const canReview = userRole === 'ADMIN' || userRole === 'PERSONNEL';
 
   const formatProviderLabel = (provider: string | undefined): string => {
+    if (provider === 'local') return 'Built-in analysis';
     if (provider === 'gemini-4-hydrogen') return 'Gemini 4 Hydrogen';
     if (provider === 'claude-opus-5.5') return 'Claude Opus 5.5';
-    return 'GPT Astra';
+    return 'OpenAI';
   };
 
   const filteredCaptures = useMemo(
@@ -176,18 +250,15 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
     [captures, activeFilter]
   );
 
-  const runLiveUploadPrediction = async (
-    imageUrl: string,
-    provider: AiProviderTarget,
-    notes: string
-  ) => {
+  const runLocalUploadPrediction = async (imageUrl: string, notes: string) => {
     const seq = ++predictionSeqRef.current;
     setPredictingUpload(true);
+    setUploadPrediction(null);
     setUploadError(null);
     try {
       const preview = await analyzePlantPhotoPreview({
         imageDataUrl: imageUrl,
-        provider,
+        localOnly: true,
         notes: notes.trim() || undefined,
       });
       if (seq !== predictionSeqRef.current) return;
@@ -210,8 +281,24 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
 
   useEffect(() => {
     if (!showUploadModal) return;
-    void runLiveUploadPrediction(uploadImageUrl, uploadAiProvider, uploadNotes);
-  }, [showUploadModal, uploadImageUrl, uploadAiProvider]);
+    void runLocalUploadPrediction(uploadImageUrl, uploadNotes);
+  }, [showUploadModal, uploadImageUrl]);
+
+  useEffect(() => {
+    if (!replacingEditPhoto) return;
+    let cancelled = false;
+    setEditError(null);
+    void analyzePlantPhotoPreview({ imageDataUrl: editImageUrl, localOnly: true })
+      .then((result) => {
+        if (cancelled) return;
+        setEditPrediction({ imageUrl: editImageUrl, result });
+        if (!result.ok) setEditError(result.error ?? 'The replacement photo could not be analyzed.');
+      })
+      .catch(() => {
+        if (!cancelled) setEditError('The replacement photo could not be analyzed.');
+      });
+    return () => { cancelled = true; };
+  }, [replacingEditPhoto, editImageUrl]);
 
   const openModal = (capture: VisionCapture) => {
     setNotesDraft(capture.verification_notes ?? '');
@@ -222,14 +309,37 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
     onSelectCapture(capture);
   };
 
+
+  async function handlePersonRescan(capture: VisionCapture) {
+    setScanningPeople(capture.id);
+    setPersonScanError(null);
+    try {
+      const response = await rescanSightingPeople(capture);
+      if (!response.ok || !response.capture) {
+        setPersonScanError({ id: capture.id, text: response.error ?? 'The person scan could not be saved.' });
+        return;
+      }
+      onUpdateCapture?.(response.capture, response.auditLogs);
+    } catch {
+      setPersonScanError({ id: capture.id, text: 'The person scan could not be completed. Try again.' });
+    } finally {
+      setScanningPeople(null);
+    }
+  }
+
   const handleOpenUploadModal = () => {
     setUploadError(null);
     setUploadPrediction(null);
     setUploadImageUrl(VISION_IMAGE_PATHS.HEALTHY);
     setUploadNotes('');
-    setUploadAiProvider('auto');
     setShowUploadModal(true);
   };
+
+  useEffect(() => {
+    if (!uploadRequested || !canReview) return;
+    handleOpenUploadModal();
+    onUploadRequestHandled();
+  }, [uploadRequested, canReview, onUploadRequestHandled]);
 
   const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -239,24 +349,30 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
       setUploadError('Please choose a JPEG, PNG, or WebP photo.');
       return;
     }
+    setReadingUploadPhoto(true);
     try {
       const dataUrl = await resizeImageFileToDataUrl(file);
       setUploadImageUrl(dataUrl);
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Unable to process image.');
+    } finally {
+      setReadingUploadPhoto(false);
     }
   };
 
   const handleSubmitUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canReview) return;
+    if (!canReview || readingUploadPhoto || predictingUpload || !uploadPrediction?.ok) return;
     setUploadError(null);
     setUploading(true);
     try {
       const res = await uploadPlantPhoto({
         imageDataUrl: uploadImageUrl,
+        personScan: uploadPrediction.personScan,
         notes: uploadNotes.trim() || undefined,
-        provider: uploadAiProvider,
+        stationId: accountStationId,
+        sensorSnapshot: accountStationId ? latestWaterReading(readings, accountStationId)?.calibrated : undefined,
+        provider: 'local',
       });
       if (!res.ok || !res.capture) {
         setUploadError(res.error ?? 'Failed to analyze and upload photo.');
@@ -264,15 +380,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
       }
       onUploadCapture?.(res.capture, res.auditLogs, res.newAlert);
       setShowUploadModal(false);
-      // For AI-predicted Unhealthy plant uploads, open inspection view showing structured assessment + care tips
-      if (res.capture.plant_condition === 'UNHEALTHY') {
-        setNotesDraft(res.capture.verification_notes ?? '');
-        setModalShowBoxes(true);
-        setShowRawOutput(false);
-        setAiResult(res.aiAnalysis ?? res.capture.ai_care_tips ?? null);
-        setAiError(null);
-        onSelectCapture(res.capture);
-      }
+      openModal(res.capture);
     } catch {
       setUploadError('Could not connect to upload endpoint.');
     } finally {
@@ -282,6 +390,8 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
 
   const handleOpenEditModal = (capture: VisionCapture) => {
     setEditError(null);
+    setEditPrediction(null);
+    setEditConditionChanged(false);
     const derivedCondition: 'HEALTHY' | 'UNHEALTHY' =
       capture.plant_condition === 'UNHEALTHY' ||
       (capture.mangrove_status !== 'HEALTHY' && capture.mangrove_status !== 'HUMAN_PRESENCE')
@@ -297,7 +407,6 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
     setEditUnhealthyType(derivedType);
     setEditImageUrl(capture.image_url);
     setEditNotes(capture.upload_notes ?? capture.verification_notes ?? '');
-    setEditAiProvider('auto');
     setEditingCapture(capture);
   };
 
@@ -309,28 +418,32 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
       setEditError('Please choose a JPEG, PNG, or WebP photo.');
       return;
     }
+    setReadingEditPhoto(true);
     try {
       const dataUrl = await resizeImageFileToDataUrl(file);
       setEditImageUrl(dataUrl);
     } catch (err) {
       setEditError(err instanceof Error ? err.message : 'Unable to process image.');
+    } finally {
+      setReadingEditPhoto(false);
     }
   };
 
   const handleSubmitEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canReview || !editingCapture) return;
+    if (!canReview || !editingCapture || readingEditPhoto || (replacingEditPhoto && !replacementPrediction?.ok)) return;
     setEditError(null);
     setSavingEdit(true);
     try {
       const res = await updatePlantCapture(
         editingCapture.id,
         {
-          plantCondition: editCondition,
-          mangroveStatus: editCondition === 'HEALTHY' ? 'HEALTHY' : editUnhealthyType,
+          plantCondition: !replacingEditPhoto && editConditionChanged ? editCondition : undefined,
+          mangroveStatus: !replacingEditPhoto && editConditionChanged && editCondition === 'UNHEALTHY'
+            ? editUnhealthyType : undefined,
           notes: editNotes.trim(),
-          imageDataUrl: editImageUrl !== editingCapture.image_url ? editImageUrl : undefined,
-          provider: editAiProvider,
+          imageDataUrl: replacingEditPhoto ? editImageUrl : undefined,
+          provider: 'local',
         },
         editingCapture
       );
@@ -339,7 +452,9 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
         return;
       }
       onUpdateCapture?.(res.capture, res.auditLogs);
-      if (selectedCapture?.id === res.capture.id) {
+      if (replacingEditPhoto) {
+        openModal(res.capture);
+      } else if (selectedCapture?.id === res.capture.id) {
         setNotesDraft(res.capture.verification_notes ?? '');
         setAiResult(res.aiAnalysis ?? res.capture.ai_care_tips ?? null);
       }
@@ -373,7 +488,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
     setAiError(null);
     try {
       const res = await runAiAssessment({
-        provider: aiProvider,
+        provider: 'local',
         captureId: capture.id,
         fallbackCapture: capture,
       });
@@ -399,69 +514,74 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
     }
   };
 
+  const filterLabel = (tab: typeof FILTER_TABS[number]) => isEngineer ? tab.engineerLabel : tab.fieldLabel;
+  const activeCategory = filterLabel(FILTER_TABS.find((tab) => tab.id === activeFilter) ?? FILTER_TABS[0]);
+  const filterOptions = FILTER_TABS.map((tab) => (
+    <button key={tab.id} type="button" aria-pressed={activeFilter === tab.id}
+      onClick={() => { setActiveFilter(tab.id); setFiltersOpen(false); }} className="control-option px-3 text-sm font-semibold">
+      {filterLabel(tab)}
+    </button>
+  ));
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-col xl:flex-row xl:items-end xl:justify-between gap-4">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">
-            {isEngineer ? 'AI Vision & Protection Monitor' : 'Camera & Sightings'}
-          </h2>
-          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+          <h1 className="page-heading">
+            {isEngineer ? 'Vision evidence' : 'Sightings'}
+          </h1>
+          <p className="page-description mt-2">
             {isEngineer
-              ? 'Manage Rhizophora photos, inspect Raspberry Pi 5 edge frames, and generate AI conservation tips.'
-              : 'Add, edit, or remove mangrove photos, generate AI care tips for threatened plants, and verify patrol sightings.'}
+              ? 'Review gateway captures, field evidence, and recorded assessment metrics.'
+              : 'Review field evidence and verify reported conditions at Tawsan Mangrove Forest Ecopark.'}
           </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          </div>
           {canReview && (
             <button
               type="button"
               onClick={handleOpenUploadModal}
-              className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition-colors whitespace-nowrap min-h-[40px]"
+              className="primary-action px-4 text-sm font-semibold"
             >
               <Upload className="h-4 w-4 shrink-0" />
-              <span>Add Mangrove Photo</span>
+              <span>Add sighting</span>
             </button>
           )}
 
-          {/* Segmented Filter Tabs */}
-          <div
-            className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 rounded-xl bg-white/80 dark:bg-[#0E262E] p-1 border border-emerald-900/10 dark:border-teal-400/20 shrink-0 shadow-xs"
-            role="tablist"
-            aria-label="Sighting Categories"
-          >
-            {FILTER_TABS.map((tab) => {
-              const active = activeFilter === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setActiveFilter(tab.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 min-h-[36px] ${
-                    active
-                      ? 'bg-emerald-600 text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  {isEngineer ? tab.engineerLabel : tab.fieldLabel}
-                </button>
-              );
-            })}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="sighting-filter-tabs segmented-control" role="group" aria-label="Sighting categories">
+            {filterOptions}
           </div>
+          <button type="button" className="sighting-filter-trigger secondary-action px-3 text-sm"
+            aria-haspopup="dialog" onClick={() => setFiltersOpen(true)}>
+            <SlidersHorizontal className="h-4 w-4" /> Filter · {activeCategory}
+          </button>
+          <span className="text-sm text-[var(--muted)]">{filteredCaptures.length} {filteredCaptures.length === 1 ? 'sighting' : 'sightings'}</span>
         </div>
       </div>
+
+      {filtersOpen && (
+        <DashboardDialog titleId="sighting-filters-title" onClose={() => setFiltersOpen(false)} width="max-w-sm">
+          <div className="space-y-4 p-4">
+            <div className="flex items-center justify-between gap-3">
+              <h2 id="sighting-filters-title" className="section-heading">Sighting filters</h2>
+              <button type="button" className="icon-control" aria-label="Close sighting filters" data-dialog-focus onClick={() => setFiltersOpen(false)}><X className="h-4 w-4" /></button>
+            </div>
+            <div className="sighting-filter-options grid gap-2" role="group" aria-label="Sighting categories">{filterOptions}</div>
+          </div>
+        </DashboardDialog>
+      )}
 
       {/* Detection Gallery Grid */}
       {filteredCaptures.length === 0 ? (
         <div className="rounded-2xl estuarine-glass p-12 text-center space-y-2">
           <p className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            No camera sightings in this category
+            {activeFilter === 'ALL' ? 'No sightings recorded' : `No sightings in ${activeCategory.toLowerCase()}`}
           </p>
           <p className="text-sm text-slate-600 dark:text-slate-400 max-w-md mx-auto">
-            Switch to All Photos or add a new Rhizophora conservation photo above.
+            New sightings will appear here when staff submit photos from the field.
           </p>
           <button
             type="button"
@@ -472,39 +592,38 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
           </button>
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+        <div className="vision-gallery">
           {filteredCaptures.map((capture) => {
             const isCritical =
               capture.physical_damage_detected ||
               capture.mangrove_status === 'PHYSICAL_DAMAGE' ||
-              (capture.human_detected && capture.verification_status === 'Confirmed Threat');
+              (capture.mangrove_status === 'HUMAN_PRESENCE' && capture.verification_status === 'Confirmed Threat');
             const isObservation =
-              (capture.human_detected || capture.mangrove_status === 'HUMAN_PRESENCE') &&
-              !isCritical;
+              capture.mangrove_status === 'HUMAN_PRESENCE' && !isCritical;
             const isHealthy = capture.mangrove_status === 'HEALTHY';
 
             const topBadgeStyles = isCritical
-              ? 'bg-rose-600 text-white'
+              ? 'bg-rose-800 text-white'
               : isObservation
-                ? 'bg-cyan-600 text-white'
+                ? 'bg-cyan-800 text-white'
                 : isHealthy
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-amber-500 text-slate-950';
+                  ? 'bg-emerald-800 text-white'
+                  : 'bg-amber-200 text-amber-950';
 
             return (
               <article
                 key={capture.id}
-                className="rounded-2xl estuarine-glass overflow-hidden flex flex-col justify-between transition-transform hover:-translate-y-0.5"
+                className="interactive-card estuarine-glass overflow-hidden flex flex-col justify-between"
               >
-                <div className="p-3.5 pb-0">
+                <div className="p-2.5 pb-0">
                   {/* Top Photo + Color-Coded Sighting Badge */}
-                  <div className="relative">
+                  <div className="relative sighting-photo">
                     <VisionBoundingBoxOverlay
                       imageUrl={capture.image_url}
                       alt={`${formatHealthStatusLabel(capture.mangrove_status)} sighting`}
                       status={capture.mangrove_status}
-                      detections={capture.detections}
-                      showBoxes={!capture.uploaded_by_role}
+                      detections={capture.uploaded_by_role ? capture.detections.filter(isPersonBox) : capture.detections}
+                      showBoxes
                     />
                     <div
                       className={`absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold shadow-md ${topBadgeStyles}`}
@@ -523,13 +642,16 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
 
                 <div className="p-4 flex-1 flex flex-col justify-between">
                   <div>
+                    {capture.human_detected && capture.mangrove_status !== 'HUMAN_PRESENCE' && (
+                      <p className="status-tag mb-2 inline-flex items-center gap-1.5 px-2 py-1 text-xs font-semibold" data-tone="technical">
+                        <UserRound className="h-4 w-4" /> Person detected
+                      </p>
+                    )}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
                         {capture.uploaded_by_role
                           ? `Uploaded by ${capture.uploaded_by_role === 'ADMIN' ? 'Admin' : 'Ranger'}${capture.uploaded_by_name ? ` · ${capture.uploaded_by_name}` : ''}`
-                          : isEngineer
-                            ? `${Math.round(capture.confidence * 100)}% AI conf.`
-                            : getCertaintyLabel(capture.confidence)}
+                          : `Station capture · ${getCertaintyLabel(capture.confidence)}`}
                       </span>
                       {!capture.uploaded_by_role && (
                         <span className="text-xs text-slate-500 dark:text-slate-400">
@@ -548,7 +670,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
 
                     <p className="mt-2 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                       <span className="font-semibold text-emerald-700 dark:text-emerald-300">
-                        {capture.ai_care_tips ? 'AI Rescue Summary: ' : 'Field Note: '}
+                        {capture.ai_care_tips ? 'Photo assessment: ' : 'Field note: '}
                       </span>
                       {capture.ai_care_tips
                         ? capture.ai_care_tips.summary
@@ -588,18 +710,18 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                       </div>
                     )}
 
-                    <div className="mt-3 pt-3 border-t border-slate-100 dark:border-teal-400/10 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                      <span>{formatFullTimestamp(capture.timestamp)}</span>
+                    <div className="mt-3 pt-3 border-t border-slate-100 dark:border-teal-400/10 flex flex-wrap gap-2 items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                      <span>{capture.station_id} · {formatFullTimestamp(capture.timestamp)} PHT</span>
                       {isEngineer && (
                         <span className="font-mono">
-                          {capture.model_version ?? 'rhizoguard-vis-v1.0-mock'} · pH {capture.sensor_snapshot.ph.toFixed(2)}
+                          {capture.model_version ?? 'rhizoguard-vis-v1.0-mock'} · pH {capture.sensor_snapshot?.ph.toFixed(2) ?? 'Unavailable'}
                         </span>
                       )}
                     </div>
                   </div>
 
                   <div className="mt-4 space-y-2.5 pt-3 border-t border-slate-100 dark:border-teal-400/10">
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span
                         className={`inline-flex items-center rounded-full px-2.5 py-1 text-[11px] font-semibold ${verificationBadgeClass(
                           capture.verification_status
@@ -612,11 +734,11 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                       <button
                         type="button"
                         onClick={() => openModal(capture)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap min-h-[38px]"
+                        className="primary-action px-3 text-xs font-semibold"
                       >
                         <Camera className="h-3.5 w-3.5" />
                         {capture.ai_care_tips
-                          ? 'View AI Care Tips'
+                          ? 'Review Assessment'
                           : isEngineer
                             ? 'Inspect Frame'
                             : 'Review Photo'}
@@ -682,15 +804,9 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
 
       {/* Detailed Inspection Modal */}
       {selectedCapture && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-3 sm:p-6 no-print"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="inspection-modal-title"
-        >
-          <div className="w-full max-w-5xl max-h-[92vh] overflow-y-auto rounded-2xl bg-[#EFF6F4] dark:bg-[#081A20] border border-emerald-900/15 dark:border-teal-400/25 shadow-2xl">
-            <div className="sticky top-0 z-10 flex items-center justify-between border-b border-emerald-900/10 dark:border-teal-400/15 bg-[#EFF6F4]/95 dark:bg-[#081A20]/95 backdrop-blur-md px-5 py-4">
-              <div>
+        <DashboardDialog titleId="inspection-modal-title" onClose={() => onSelectCapture(null)} width="max-w-6xl">
+            <div className="dialog-heading inspection-heading sticky top-0 z-10 px-4 sm:px-5 py-3">
+              <div className="min-w-0">
                 <h3
                   id="inspection-modal-title"
                   className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100"
@@ -703,7 +819,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                     : `Captured ${formatFullTimestamp(selectedCapture.timestamp)} · ${getCertaintyLabel(selectedCapture.confidence)}`}
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="inspection-tools flex flex-wrap items-center gap-2">
                 {canReview && (
                   <>
                     <button
@@ -735,32 +851,39 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                     )}
                   </>
                 )}
-                <button
-                  type="button"
-                  onClick={() => onSelectCapture(null)}
-                  aria-label="Close inspection modal"
-                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-white/10"
-                >
-                  <X className="h-5 w-5" />
-                </button>
               </div>
+              <button type="button" onClick={() => onSelectCapture(null)} aria-label="Close inspection modal"
+                data-dialog-focus className="inspection-close icon-control">
+                <X className="h-5 w-5" />
+              </button>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 p-5">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 p-4 sm:p-5">
               {/* Left: High-res frame + highlight toggle */}
               <div className="lg:col-span-7 space-y-3">
+                <div className="inspection-photo-stage" tabIndex={zoom > 1 ? 0 : undefined} aria-label="Photo viewer">
+                <div style={{ width: `${100 * zoom}%` }}>
                 <VisionBoundingBoxOverlay
                   imageUrl={selectedCapture.image_url}
                   alt={`Detailed inspection of ${formatHealthStatusLabel(selectedCapture.mangrove_status)}`}
                   status={selectedCapture.mangrove_status}
                   detections={selectedCapture.detections}
                   showBoxes={modalShowBoxes}
+                  fit="contain"
                 />
+                </div>
+                </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-1" role="group" aria-label="Photo zoom">
+                    <button type="button" className="icon-control" onClick={() => setZoom(zoom - .5)} disabled={zoom <= 1} aria-label="Zoom out">−</button>
+                    <button type="button" className="secondary-action px-2 font-mono text-xs" onClick={() => setZoom(1)} aria-label="Reset photo zoom">{Math.round(zoom * 100)}%</button>
+                    <button type="button" className="icon-control" onClick={() => setZoom(zoom + .5)} disabled={zoom >= 2} aria-label="Zoom in">+</button>
+                  </div>
                   <button
                     type="button"
                     onClick={() => setModalShowBoxes((prev) => !prev)}
+                    aria-pressed={modalShowBoxes}
                     className="inline-flex items-center gap-2 rounded-xl border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#0E262E] px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-teal-950/60 transition-colors"
                   >
                     {modalShowBoxes ? (
@@ -780,56 +903,47 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                   </span>
                 </div>
 
-                {/* GPT Astra / Claude Opus 5.5 Sighting Correlation (Ranger & Admin only) */}
+                <section className="estuarine-glass p-4 space-y-2" aria-label="Person detection">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="flex items-center gap-2 font-semibold"><UserRound className="h-4 w-4" /> Person detection</h4>
+                    {canReview && <button type="button" className="secondary-action px-3 text-xs font-semibold"
+                      onClick={() => void handlePersonRescan(selectedCapture)} disabled={scanningPeople !== null}>
+                      {scanningPeople === selectedCapture.id ? 'Scanning…' : selectedCapture.person_scan_model ? 'Scan again' : 'Scan for people'}
+                    </button>}
+                  </div>
+                  <p role="status" className="text-sm text-[var(--muted)]">{selectedCapture.human_detected
+                    ? 'Person detected. Review the photo for evidence of activity or damage.'
+                    : selectedCapture.person_scan_model ? 'No person detected in this scan.' : 'Scan this photo for visible people.'}</p>
+                  {personScanError?.id === selectedCapture.id && <p role="alert" className="text-sm text-[var(--critical)]">{personScanError.text}</p>}
+                </section>
+                <section className="estuarine-glass p-4 space-y-3" aria-labelledby="sighting-record-heading">
+                  <h4 id="sighting-record-heading" className="font-semibold">Sighting record</h4>
+                  <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+                    <div><dt className="text-xs text-[var(--muted)]">Monitoring station</dt><dd>{selectedCapture.station_id}</dd></div>
+                    <div><dt className="text-xs text-[var(--muted)]">Reporter</dt><dd>{selectedCapture.uploaded_by_name ?? (selectedCapture.uploaded_by_role === 'ADMIN' ? 'Administrator' : selectedCapture.uploaded_by_role === 'PERSONNEL' ? 'Field ranger' : 'Station camera')}</dd></div>
+                    <div><dt className="text-xs text-[var(--muted)]">Review status</dt><dd>{getPlainVerificationLabel(selectedCapture.verification_status)}</dd></div>
+                    <div><dt className="text-xs text-[var(--muted)]">Captured</dt><dd>{formatFullTimestamp(selectedCapture.timestamp)} PHT</dd></div>
+                  </dl>
+                  {selectedCapture.upload_notes && <p className="text-sm break-words"><strong>Field note</strong><br />{selectedCapture.upload_notes}</p>}
+                  {linkedAlerts.length > 0 && (
+                    <div className="border-t border-[var(--line)] pt-2">
+                      <h5 className="text-xs font-semibold">Related alerts</h5>
+                      <ul className="mt-1 space-y-2 text-sm">
+                        {linkedAlerts.map((alert) => <li key={alert.id}><span className="status-tag mr-2 px-1.5 py-0.5 text-xs font-semibold" data-tone={alert.severity === 'observation' ? 'technical' : alert.severity}>{alert.severity}</span>{alert.title}</li>)}
+                      </ul>
+                    </div>
+                  )}
+                </section>
                 {canReview && (
                   <div className="rounded-xl estuarine-glass p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <Sparkles className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                         <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
-                          AI Visual Indicator Assessment
+                          Visual Indicator Assessment
                         </h4>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <div
-                          role="group"
-                          aria-label="Select AI model for sighting analysis"
-                          className="inline-flex flex-wrap items-center rounded-lg border border-slate-300 dark:border-teal-400/20 bg-white dark:bg-[#07171C] p-0.5"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => setAiProvider('gemini-4-hydrogen')}
-                            className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                              aiProvider === 'gemini-4-hydrogen'
-                                ? 'bg-emerald-600 text-white'
-                                : 'text-slate-600 dark:text-slate-300'
-                            }`}
-                          >
-                            Gemini 4 Hydrogen
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setAiProvider('gpt-astra')}
-                            className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                              aiProvider === 'gpt-astra'
-                                ? 'bg-emerald-600 text-white'
-                                : 'text-slate-600 dark:text-slate-300'
-                            }`}
-                          >
-                            GPT Astra
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setAiProvider('claude-opus-5.5')}
-                            className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                              aiProvider === 'claude-opus-5.5'
-                                ? 'bg-emerald-600 text-white'
-                                : 'text-slate-600 dark:text-slate-300'
-                            }`}
-                          >
-                            Claude Opus 5.5
-                          </button>
-                        </div>
                         <button
                           type="button"
                           disabled={aiLoading}
@@ -868,7 +982,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                         {aiResult.recommended_actions && aiResult.recommended_actions.length > 0 && (
                           <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3 space-y-1.5">
                             <p className="font-bold text-emerald-800 dark:text-emerald-200">
-                              Care Tips to Save &amp; Restore This Rhizophora:
+                              Recommendations
                             </p>
                             <ol className="list-decimal list-inside space-y-1 text-slate-700 dark:text-slate-200 leading-relaxed">
                               {aiResult.recommended_actions.map((tip, idx) => (
@@ -886,6 +1000,18 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                     )}
                   </div>
                 )}
+
+                <details className="estuarine-glass p-4 text-sm">
+                  <summary className="cursor-pointer font-semibold">Photo assessment references</summary>
+                  <p className="mt-2 text-[var(--muted)]">
+                    Use these published <em>Rhizophora apiculata</em> examples when checking visible stress in the field.
+                  </p>
+                  <ul className="mt-2 list-disc pl-5 text-[var(--accent-ink)]">
+                    <li><a className="underline" href="https://journalajfar.com/index.php/AJFAR/article/view/393" target="_blank" rel="noreferrer">Healthy and spotted leaves in Palawan</a></li>
+                    <li><a className="underline" href="https://doi.org/10.1002/ndr2.12287" target="_blank" rel="noreferrer">Leaf blight examples in Malaysia</a></li>
+                    <li><a className="underline" href="https://atr.vsu.edu.ph/index.php/ATR/article/download/318/309/599#page=8" target="_blank" rel="noreferrer">Normal and drought-stressed seedlings</a></li>
+                  </ul>
+                </details>
               </div>
 
               {/* Right: Structured AI Assessment, Highlights, Water Conditions & Verification */}
@@ -921,11 +1047,11 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                           Discoloration Score
                         </span>
                         <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
-                          {(
+                          {Math.round(100 * (
                             selectedCapture.ai_assessment?.discoloration_score ??
                             selectedCapture.discoloration_score ??
                             0
-                          ).toFixed(2)}
+                          ))}%
                         </span>
                       </div>
                       <div className="rounded-lg bg-white/60 dark:bg-[#07171C]/70 p-2.5 border border-emerald-900/10 dark:border-teal-400/15">
@@ -1025,38 +1151,14 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                   </ul>
                 </div>
 
-                <div className="rounded-xl estuarine-glass p-4">
-                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    {isEngineer ? 'Synchronized ESP32 Hydrology Snapshot' : 'Water Conditions at Photo Time'}
-                  </h4>
-                  <div className="mt-3 grid grid-cols-2 gap-3 text-xs">
-                    <div>
-                      <span className="block text-slate-500 dark:text-slate-400">Water Acidity</span>
-                      <span className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
-                        {selectedCapture.sensor_snapshot.ph.toFixed(2)} pH
-                      </span>
-                    </div>
-                    <div>
-                      <span className="block text-slate-500 dark:text-slate-400">Saltiness</span>
-                      <span className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
-                        {selectedCapture.sensor_snapshot.salinity_ppt.toFixed(1)} ppt
-                        {isEngineer ? ` (${selectedCapture.sensor_snapshot.ec_ms_cm.toFixed(1)} mS/cm)` : ''}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="block text-slate-500 dark:text-slate-400">Temperature</span>
-                      <span className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
-                        {selectedCapture.sensor_snapshot.water_temp_c.toFixed(1)} °C
-                      </span>
-                    </div>
-                    <div>
-                      <span className="block text-slate-500 dark:text-slate-400">Tide Depth</span>
-                      <span className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
-                        {selectedCapture.sensor_snapshot.water_level_cm.toFixed(1)} cm
-                      </span>
-                    </div>
-                  </div>
-                </div>
+                <WaterConditionAssessment
+                  key={selectedCapture.id}
+                  capture={selectedCapture}
+                  readings={readings}
+                  thresholds={thresholds}
+                  simulation={simulation}
+                  showConductivity={isEngineer}
+                />
 
                 {canReview ? (
                   <div className="rounded-xl estuarine-glass p-4">
@@ -1068,7 +1170,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                     </p>
                     {selectedCapture.human_detected && (
                       <p className="mt-1.5 text-[11px] font-medium text-cyan-700 dark:text-cyan-300">
-                        Human presence logged strictly as a low-severity observation — zero facial recognition or identity tracking.
+                        Person detection flags an observation for field review.
                       </p>
                     )}
                     <div className="mt-3 grid grid-cols-2 gap-2">
@@ -1139,19 +1241,12 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 )}
               </div>
             </div>
-          </div>
-        </div>
+        </DashboardDialog>
       )}
       {/* Upload Rhizophora Photo Modal with Automatic AI Prediction (Ranger & Admin only) */}
       {showUploadModal && canReview && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-3 sm:p-6 no-print"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="upload-plant-modal-title"
-        >
-          <div className="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-2xl bg-[#EFF6F4] dark:bg-[#081A20] border border-emerald-900/15 dark:border-teal-400/25 shadow-2xl">
-            <div className="sticky top-0 z-10 flex items-center justify-between border-b border-emerald-900/10 dark:border-teal-400/15 bg-[#EFF6F4]/95 dark:bg-[#081A20]/95 backdrop-blur-md px-5 py-4">
+        <DashboardDialog titleId="upload-plant-modal-title" onClose={() => setShowUploadModal(false)} width="max-w-2xl">
+            <div className="dialog-heading sticky top-0 z-10 flex items-center justify-between px-4 sm:px-5 py-3">
               <div className="flex items-center gap-2.5">
                 <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-600/15 text-emerald-700 dark:text-emerald-300">
                   <ImagePlus className="h-5 w-5" />
@@ -1172,6 +1267,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 type="button"
                 onClick={() => setShowUploadModal(false)}
                 aria-label="Close upload modal"
+                data-dialog-focus
                 className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-white/10"
               >
                 <X className="h-5 w-5" />
@@ -1254,134 +1350,14 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 </div>
               </div>
 
-              {/* AI Vision Engine Selector */}
-              <div>
-                <label
-                  htmlFor="upload-ai-model"
-                  className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1"
-                >
-                  AI Vision Engine
-                </label>
-                <select
-                  id="upload-ai-model"
-                  value={uploadAiProvider}
-                  onChange={(e) => setUploadAiProvider(e.target.value as AiProviderTarget)}
-                  className="w-full rounded-xl border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#07171C] px-3 py-2.5 text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                >
-                  <option value="auto">Auto (Gemini / GPT Astra / Claude Opus)</option>
-                  <option value="gemini-4-hydrogen">Gemini 4 Hydrogen</option>
-                  <option value="gpt-astra">GPT Astra</option>
-                  <option value="claude-opus-5.5">Claude Opus 5.5</option>
-                </select>
-              </div>
-
-              {/* Automatic AI Prediction Preview Panel */}
-              <div
-                aria-live="polite"
-                className={`rounded-xl border p-4 space-y-3 transition-colors ${
-                  predictingUpload
-                    ? 'border-teal-400/30 bg-teal-500/5'
-                    : uploadPrediction?.predictedCondition === 'UNHEALTHY'
-                      ? 'border-amber-500/40 bg-amber-500/10'
-                      : 'border-emerald-500/35 bg-emerald-500/10'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    {predictingUpload ? (
-                      <Loader2 className="h-4 w-4 animate-spin text-teal-600 dark:text-teal-300 shrink-0" />
-                    ) : (
-                      <Sparkles className="h-4 w-4 text-emerald-600 dark:text-emerald-300 shrink-0" />
-                    )}
-                    <span className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-100">
-                      AI Automatic Prediction
-                    </span>
-                  </div>
-
-                  {!predictingUpload && uploadPrediction && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span
-                        data-testid="ai-predicted-condition"
-                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-                          uploadPrediction.predictedCondition === 'HEALTHY'
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-amber-500 text-slate-950'
-                        }`}
-                      >
-                        Predicted: {uploadPrediction.predictedCondition}
-                      </span>
-                      {uploadPrediction.mangroveStatus && (
-                        <span className="rounded-full border border-slate-300 dark:border-teal-400/25 bg-white/80 dark:bg-[#07171C] px-2.5 py-0.5 text-[11px] font-semibold text-slate-800 dark:text-slate-100">
-                          {formatHealthStatusLabel(uploadPrediction.mangroveStatus)}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {predictingUpload ? (
-                  <p className="text-xs text-slate-600 dark:text-slate-300">
-                    Analyzing mangrove leaf coloration, canopy coverage, and stem indicators...
-                  </p>
-                ) : uploadPrediction ? (
-                  <>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                      <div className="rounded-lg bg-white/75 dark:bg-[#07171C]/80 px-2.5 py-2 border border-emerald-900/10 dark:border-teal-400/15">
-                        <span className="block text-[10px] text-slate-500 dark:text-slate-400">
-                          Confidence
-                        </span>
-                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
-                          {Math.round((uploadPrediction.confidence ?? 0) * 100)}%
-                        </span>
-                      </div>
-                      <div className="rounded-lg bg-white/75 dark:bg-[#07171C]/80 px-2.5 py-2 border border-emerald-900/10 dark:border-teal-400/15">
-                        <span className="block text-[10px] text-slate-500 dark:text-slate-400">
-                          Discoloration Score
-                        </span>
-                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
-                          {(uploadPrediction.discolorationScore ?? 0).toFixed(2)}
-                        </span>
-                      </div>
-                      <div className="rounded-lg bg-white/75 dark:bg-[#07171C]/80 px-2.5 py-2 border border-emerald-900/10 dark:border-teal-400/15">
-                        <span className="block text-[10px] text-slate-500 dark:text-slate-400">
-                          Leaf Count
-                        </span>
-                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
-                          {uploadPrediction.leafCount ?? '—'}
-                        </span>
-                      </div>
-                      <div className="rounded-lg bg-white/75 dark:bg-[#07171C]/80 px-2.5 py-2 border border-emerald-900/10 dark:border-teal-400/15">
-                        <span className="block text-[10px] text-slate-500 dark:text-slate-400">
-                          Canopy Coverage
-                        </span>
-                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
-                          {uploadPrediction.canopyCoveragePct ?? '—'}%
-                        </span>
-                      </div>
-                    </div>
-
-                    {uploadPrediction.aiAnalysis?.summary && (
-                      <p className="text-xs text-slate-800 dark:text-slate-100 leading-relaxed">
-                        {uploadPrediction.aiAnalysis.summary}
-                      </p>
-                    )}
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
-                      <span>
-                        Visual indicator prediction only (not a diagnosis) · Saves as{' '}
-                        <strong>Unverified</strong> for ranger review.
-                      </span>
-                      <span className="font-mono font-semibold">
-                        {uploadPrediction.modelVersion}
-                      </span>
-                    </div>
-                  </>
-                ) : (
-                  <p className="text-xs text-slate-600 dark:text-slate-300">
-                    Select or upload a mangrove photo above to run automatic AI classification.
-                  </p>
-                )}
-              </div>
+              <ol aria-label="Sighting submission progress" className="grid grid-cols-3 gap-2 text-xs font-semibold">
+                <li className="status-tag px-2 py-2" data-tone="technical">1. Select photo</li>
+                <li className="status-tag px-2 py-2" data-tone={predictingUpload ? 'technical' : undefined}>2. {predictingUpload ? 'Processing' : 'Review assessment'}</li>
+                <li className="status-tag px-2 py-2" data-tone={uploading ? 'technical' : 'offline'}>3. {uploading ? 'Saving' : 'Save sighting'}</li>
+              </ol>
+              {predictingUpload ? (
+                <p role="status" className="text-sm text-[var(--muted)]">Processing visible indicators…</p>
+              ) : uploadPrediction && <PhotoAssessmentSummary result={uploadPrediction} />}
 
               <div>
                 <div className="flex items-center justify-between mb-1">
@@ -1395,11 +1371,11 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                     type="button"
                     disabled={predictingUpload}
                     onClick={() =>
-                      void runLiveUploadPrediction(uploadImageUrl, uploadAiProvider, uploadNotes)
+                      void runLocalUploadPrediction(uploadImageUrl, uploadNotes)
                     }
                     className="text-[11px] font-semibold text-emerald-700 dark:text-teal-300 hover:underline disabled:opacity-50"
                   >
-                    Re-run AI Preview
+                    Refresh Preview
                   </button>
                 </div>
                 <textarea
@@ -1432,7 +1408,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={uploading || predictingUpload}
+                  disabled={uploading || readingUploadPhoto || predictingUpload || !uploadPrediction?.ok}
                   className={`inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-xs font-bold text-white shadow-sm disabled:opacity-60 transition-colors ${
                     uploadPrediction?.predictedCondition === 'UNHEALTHY'
                       ? 'bg-amber-600 hover:bg-amber-500'
@@ -1444,20 +1420,13 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </DashboardDialog>
       )}
 
       {/* Edit Mangrove Photo Modal (Ranger & Admin only) */}
       {editingCapture && canReview && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-3 sm:p-6 no-print"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="edit-plant-modal-title"
-        >
-          <div className="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-2xl bg-[#EFF6F4] dark:bg-[#081A20] border border-emerald-900/15 dark:border-teal-400/25 shadow-2xl">
-            <div className="sticky top-0 z-10 flex items-center justify-between border-b border-emerald-900/10 dark:border-teal-400/15 bg-[#EFF6F4]/95 dark:bg-[#081A20]/95 backdrop-blur-md px-5 py-4">
+        <DashboardDialog titleId="edit-plant-modal-title" onClose={() => setEditingCapture(null)} width="max-w-2xl">
+            <div className="dialog-heading sticky top-0 z-10 flex items-center justify-between px-4 sm:px-5 py-3">
               <div className="flex items-center gap-2.5">
                 <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-600/15 text-emerald-700 dark:text-emerald-300">
                   <Pencil className="h-4 w-4" />
@@ -1478,6 +1447,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 type="button"
                 onClick={() => setEditingCapture(null)}
                 aria-label="Close edit photo modal"
+                data-dialog-focus
                 className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-white/10"
               >
                 <X className="h-5 w-5" />
@@ -1485,10 +1455,10 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
             </div>
 
             <form onSubmit={(e) => void handleSubmitEdit(e)} className="p-5 space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {!replacingEditPhoto && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <button
                   type="button"
-                  onClick={() => setEditCondition('HEALTHY')}
+                  onClick={() => { setEditCondition('HEALTHY'); setEditConditionChanged(true); }}
                   className={`rounded-xl border p-3.5 text-left transition-all ${
                     editCondition === 'HEALTHY'
                       ? 'border-emerald-500 bg-emerald-500/15 ring-1 ring-emerald-500'
@@ -1506,7 +1476,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setEditCondition('UNHEALTHY')}
+                  onClick={() => { setEditCondition('UNHEALTHY'); setEditConditionChanged(true); }}
                   className={`rounded-xl border p-3.5 text-left transition-all ${
                     editCondition === 'UNHEALTHY'
                       ? 'border-amber-500 bg-amber-500/15 ring-1 ring-amber-500'
@@ -1521,9 +1491,9 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                     Refreshes AI visual indicator &amp; rehabilitation care tips to save it.
                   </p>
                 </button>
-              </div>
+              </div>}
 
-              {editCondition === 'UNHEALTHY' && (
+              {!replacingEditPhoto && editCondition === 'UNHEALTHY' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label
@@ -1535,15 +1505,16 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                     <select
                       id="edit-stress-type"
                       value={editUnhealthyType}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        setEditConditionChanged(true);
                         setEditUnhealthyType(
                           e.target.value as
                             | 'LEAF_DISCOLORATION'
                             | 'LEAF_LOSS'
                             | 'PHYSICAL_DAMAGE'
                             | 'CANOPY_CHANGE'
-                        )
-                      }
+                        );
+                      }}
                       className="w-full rounded-xl border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#07171C] px-3 py-2.5 text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
                     >
                       <option value="LEAF_DISCOLORATION">Yellowing / Leaf Discoloration</option>
@@ -1553,25 +1524,6 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                     </select>
                   </div>
 
-                  <div>
-                    <label
-                      htmlFor="edit-ai-model"
-                      className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1"
-                    >
-                      AI Care Advisor Engine
-                    </label>
-                    <select
-                      id="edit-ai-model"
-                      value={editAiProvider}
-                      onChange={(e) => setEditAiProvider(e.target.value as AiProviderTarget)}
-                      className="w-full rounded-xl border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#07171C] px-3 py-2.5 text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                    >
-                      <option value="auto">Auto (Gemini / GPT Astra / Claude Opus)</option>
-                      <option value="gemini-4-hydrogen">Gemini 4 Hydrogen</option>
-                      <option value="gpt-astra">GPT Astra</option>
-                      <option value="claude-opus-5.5">Claude Opus 5.5</option>
-                    </select>
-                  </div>
                 </div>
               )}
 
@@ -1620,6 +1572,13 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 </div>
               </div>
 
+              {replacingEditPhoto && replacementPrediction?.ok && (
+                <PhotoAssessmentSummary result={replacementPrediction} />
+              )}
+              {replacingEditPhoto && !replacementPrediction && !editError && (
+                <p role="status" className="text-sm text-[var(--muted)]">Analyzing replacement photo…</p>
+              )}
+
               <div>
                 <label
                   htmlFor="edit-field-notes"
@@ -1657,7 +1616,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={savingEdit}
+                  disabled={savingEdit || readingEditPhoto || (replacingEditPhoto && !replacementPrediction?.ok)}
                   className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-5 py-2.5 text-xs font-bold text-white shadow-sm disabled:opacity-60 transition-colors"
                 >
                   <Pencil className="h-3.5 w-3.5" />
@@ -1665,8 +1624,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </DashboardDialog>
       )}
     </div>
   );

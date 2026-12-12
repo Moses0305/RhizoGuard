@@ -1,4 +1,7 @@
 import React, { useMemo, useState } from 'react';
+import type { AlertDeliveryChannel } from '../utils/alertMessage';
+import { DashboardDialog } from './DashboardDialog';
+import { notificationSummary, prioritizeAlerts, recommendedAlertAction } from '../utils/alertPresentation';
 import {
   AlertTriangle,
   Camera,
@@ -11,6 +14,7 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
+import { CartesianGrid, Line, LineChart, ResponsiveContainer, XAxis, YAxis } from 'recharts';
 import type { DashboardViewMode } from '../services/dataService';
 import type {
   AuditLogEntry,
@@ -23,6 +27,7 @@ import {
   computeThesisMetrics,
   formatFullTimestamp,
   formatManilaDateTime,
+  formatManilaTime,
   generateTelemetryCsv,
 } from '../utils/telemetryLogic';
 
@@ -33,8 +38,13 @@ interface AlertsLogViewProps {
   auditLogs: AuditLogEntry[];
   viewMode: DashboardViewMode;
   userRole: UserRole;
+  deviceStatus: import('../types/telemetry').StationDeviceStatus;
+  simulation: boolean;
+  showPrintSummary: boolean;
+  setShowPrintSummary: (open: boolean) => void;
   onAcknowledgeAlert: (alertId: string) => void;
-  onDispatchNotification: (alertId: string) => void;
+  sendingAlert: string | null;
+  onDispatchNotification: (alertId: string, channel?: AlertDeliveryChannel) => void;
   onMarkNotificationAcknowledged: (alertId: string, notificationId: string) => void;
   onInspectCapture: (captureId: string) => void;
   onNotifyToast: (title: string, message: string) => void;
@@ -47,7 +57,12 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
   auditLogs,
   viewMode,
   userRole,
+  deviceStatus,
+  simulation,
+  showPrintSummary,
+  setShowPrintSummary,
   onAcknowledgeAlert,
+  sendingAlert,
   onDispatchNotification,
   onMarkNotificationAcknowledged,
   onInspectCapture,
@@ -55,7 +70,6 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
 }) => {
   const [severityFilter, setSeverityFilter] = useState<'ALL' | 'critical' | 'warning' | 'observation'>('ALL');
   const [auditTab, setAuditTab] = useState<'ALL' | 'AUTH' | 'OPS'>('ALL');
-  const [showPrintSummary, setShowPrintSummary] = useState(false);
 
   const isAdmin = userRole === 'ADMIN';
   const isEngineer = viewMode === 'engineer';
@@ -84,6 +98,16 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
     return alerts.filter((a) => a.severity === severityFilter);
   }, [alerts, severityFilter]);
 
+  const reportReadings = useMemo(() => [...readings].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)), [readings]);
+  const reportStart = reportReadings[0];
+  const reportEnd = reportReadings.at(-1);
+  const reportStations = [...new Set([...readings, ...captures, ...alerts].map((record) => record.station_id))].sort();
+  const reportTide = useMemo(() => reportReadings
+    .filter((reading) => reading.station_id === reportEnd?.station_id && Number.isFinite(reading.calibrated.water_level_cm))
+    .map((reading) => ({ timestamp: Date.parse(reading.timestamp), depth: reading.calibrated.water_level_cm })), [reportReadings, reportEnd?.station_id]);
+  const humanSightings = captures.filter((capture) => capture.human_detected).length;
+  const damageSightings = captures.filter((capture) => capture.physical_damage_detected).length;
+  const openAlertCount = alerts.filter((alert) => !alert.acknowledged).length;
   const handleExportCsv = () => {
     if (!isAdmin) return;
     const csv = generateTelemetryCsv(readings, captures, alerts);
@@ -108,29 +132,26 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
       {/* Header & One-Click Export Actions */}
       <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4 no-print">
         <div>
-          <span className="inline-flex items-center rounded-full bg-emerald-600/15 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 mb-1.5">
-            {isAdmin ? 'Admin Command · Incident & Thesis Log' : 'Ranger Patrol Queue'}
-          </span>
-          <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+          <h1 className="page-heading">
             {isAdmin && isEngineer
-              ? 'Alerts, LGU Notifications & Thesis Evaluation Log'
+              ? 'Alert operations'
               : userRole === 'PERSONNEL'
-                ? 'Patrol Alerts & LGU Incident Reports'
+                ? 'Patrol alerts'
                 : 'Alerts & Reports'}
-          </h2>
-          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+          </h1>
+          <p className="page-description mt-2">
             {isAdmin && isEngineer
-              ? 'Track automated threshold breaches, LGU webhook/SMS latency, and true-positive evaluation metrics.'
-              : 'Review shoreline alerts sent to MENRO & Bantay Dagat, mark them checked, and notify LGU responders.'}
+              ? 'Review threshold events, dispatch status, and the station audit trail.'
+              : 'Review open station alerts, verify sightings, and notify LGU responders.'}
           </p>
         </div>
 
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5">
           {isAdmin && (
             <button
               type="button"
               onClick={handleExportCsv}
-              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#0E262E] px-4 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-teal-950/60 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+              className="secondary-action px-4 text-xs font-semibold"
             >
               <Download className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
               {isEngineer ? 'Export Telemetry & Detections (CSV)' : 'Download Data (CSV)'}
@@ -139,7 +160,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
           <button
             type="button"
             onClick={() => setShowPrintSummary(true)}
-            className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+            className="primary-action inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold whitespace-nowrap shrink-0 min-h-[40px]"
           >
             <FileText className="h-4 w-4 shrink-0" />
             {isEngineer ? 'Printable LGU Incident Summary' : 'Printable LGU Report'}
@@ -287,11 +308,8 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
               key={sev.id}
               type="button"
               onClick={() => setSeverityFilter(sev.id)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                severityFilter === sev.id
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-              }`}
+              aria-pressed={severityFilter === sev.id}
+              className="control-option px-3 text-xs font-semibold"
             >
               {isEngineer ? sev.engLabel : sev.fieldLabel}
             </button>
@@ -312,24 +330,20 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
               No incidents recorded for this filter
             </p>
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-              Everything is calm. Simulate a water shift or sighting in Device &amp; Setup to test notifications.
+              No alerts match the selected severity.
             </p>
           </div>
         ) : (
-          filteredAlerts.map((alert) => {
+          prioritizeAlerts(filteredAlerts).map(({ alert, heading }) => {
             const isCritical = alert.severity === 'critical';
             const isObservation = alert.severity === 'observation';
             const latestNotif = alert.notifications[0];
-            const stripeClass = isCritical
-              ? 'border-l-4 border-l-rose-500'
-              : isObservation
-                ? 'border-l-4 border-l-cyan-500'
-                : 'border-l-4 border-l-amber-500';
-
             return (
+              <React.Fragment key={alert.id}>
+                {heading && <h2 className="section-heading pt-2">{heading}</h2>}
               <article
-                key={alert.id}
-                className={`rounded-2xl estuarine-glass p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 ${stripeClass}`}
+                data-severity={alert.severity}
+                className="alert-card estuarine-glass p-4 sm:p-5 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4"
               >
                 <div className="flex items-start gap-3.5 flex-1">
                   <div
@@ -374,7 +388,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                               : 'Needs Attention'}
                       </span>
                       <span className="text-slate-500 dark:text-slate-400">
-                        {formatFullTimestamp(alert.timestamp)} (Asia/Manila)
+                        {alert.station_id} · {formatFullTimestamp(alert.timestamp)} PHT
                       </span>
                       <span className="text-slate-400">·</span>
                       <span
@@ -394,10 +408,11 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                     <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                       {alert.description}
                     </p>
+                    <p className="text-xs text-[var(--muted)]"><strong>Next action</strong> · {recommendedAlertAction(alert)}</p>
 
                     <div className="pt-2 border-t border-slate-100 dark:border-teal-400/10 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-600 dark:text-slate-300">
                       <span>
-                        Notified: <strong>Sent to MENRO &amp; Bantay Dagat</strong>
+                        LGU dispatch: <strong>{notificationSummary(alert.notifications)}</strong>
                       </span>
                       {isEngineer && latestNotif && (
                         <>
@@ -407,7 +422,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                           <span className="font-mono">
                             Latency: <strong>{latestNotif.latency_ms} ms</strong> ({(latestNotif.latency_ms / 1000).toFixed(2)}s)
                           </span>
-                          {latestNotif.status !== 'Acknowledged' && canReview && (
+                          {latestNotif.status !== 'Acknowledged' && latestNotif.status !== 'Failed' && canReview && (
                             <button
                               type="button"
                               onClick={() =>
@@ -429,7 +444,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onAcknowledgeAlert(alert.id)}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap min-h-[42px]"
+                      className="primary-action inline-flex items-center gap-1.5 rounded-xl px-4 py-2.5 text-xs font-semibold whitespace-nowrap min-h-[42px]"
                     >
                       <Check className="h-4 w-4" />
                       {isEngineer ? 'Acknowledge' : 'Mark as Checked'}
@@ -445,18 +460,26 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                       {isEngineer ? 'Inspect Capture' : 'See Photo'}
                     </button>
                   )}
-                  {isEngineer && canReview && (
+                  {canReview && (
+                    <>
                     <button
                       type="button"
+                      disabled={Boolean(sendingAlert)}
                       onClick={() => onDispatchNotification(alert.id)}
                       className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-teal-400/25 px-3.5 py-2.5 text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-teal-950/50 transition-colors whitespace-nowrap min-h-[42px]"
                     >
                       <Send className="h-3.5 w-3.5" />
-                      Resend Webhook
+                      {sendingAlert === alert.id ? 'Sending…' : 'Notify LGU'}
                     </button>
+                    <button type="button" disabled={Boolean(sendingAlert)} className="secondary-action px-3 text-xs font-semibold"
+                      onClick={() => onDispatchNotification(alert.id, 'SMS')}>Send SMS</button>
+                    <button type="button" disabled={Boolean(sendingAlert)} className="secondary-action px-3 text-xs font-semibold"
+                      onClick={() => onDispatchNotification(alert.id, 'Email')}>Send email</button>
+                    </>
                   )}
                 </div>
               </article>
+              </React.Fragment>
             );
           })
         )}
@@ -489,6 +512,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                     key={t.id}
                     type="button"
                     onClick={() => setAuditTab(t.id)}
+                    aria-pressed={auditTab === t.id}
                     className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold border transition-colors ${
                       auditTab === t.id
                         ? 'bg-emerald-600 text-white border-emerald-600'
@@ -505,8 +529,8 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
             </span>
           </div>
         </div>
-        <div className="overflow-x-auto border border-slate-200/80 dark:border-teal-400/15 rounded-xl">
-          <table className="w-full text-left text-xs">
+        <div className="table-scroll" tabIndex={0} role="region" aria-label="Scrollable system audit log">
+          <table className="field-table">
             <thead className="bg-slate-100/90 dark:bg-[#081A20] text-slate-700 dark:text-slate-300 font-semibold">
               <tr>
                 <th className="px-3 py-2">Date &amp; Time (PHT)</th>
@@ -559,30 +583,24 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
 
       {/* Printable LGU Incident & Thesis Evaluation Summary Modal (Mobile Stacked Cleanly) */}
       {showPrintSummary && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-3 sm:p-6"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="printable-summary-title"
-        >
-          <div className="print-only-container w-full max-w-4xl max-h-[92vh] overflow-y-auto rounded-2xl bg-white text-slate-900 border border-slate-300 shadow-2xl p-5 sm:p-8">
+        <DashboardDialog titleId="printable-summary-title" onClose={() => setShowPrintSummary(false)} width="max-w-4xl p-5 sm:p-8" printable>
             <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 border-b border-slate-200 pb-4">
               <div className="min-w-0">
                 <p className="text-xs uppercase tracking-wider text-emerald-700 font-bold">
-                  RhizoGuard Official Telemetry &amp; Evaluation Report
+                  RhizoGuard · Environmental monitoring
                 </p>
                 <h3 id="printable-summary-title" className="text-lg sm:text-xl font-bold text-slate-900 mt-1">
-                  LGU Incident &amp; Thesis Evaluation Summary
+                  LGU Environmental Monitoring Report
                 </h3>
                 <p className="text-xs text-slate-600 mt-0.5 font-mono">
-                  Site: Tawsan Mangrove Forest Ecopark · Station: RHIZO-STN-01 · Species: Rhizophora apiculata · {new Date().toLocaleString()}
+                  Tawsan Mangrove Forest Ecopark · {reportStations.join(', ') || 'No station records'} · Prepared {formatFullTimestamp(new Date().toISOString())} PHT
                 </p>
               </div>
               <div className="flex items-center gap-2 no-print shrink-0">
                 <button
                   type="button"
                   onClick={() => window.print()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                  className="primary-action inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold whitespace-nowrap shrink-0 min-h-[40px]"
                 >
                   <Printer className="h-4 w-4 shrink-0" />
                   Print / Save PDF
@@ -591,6 +609,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                   type="button"
                   onClick={() => setShowPrintSummary(false)}
                   aria-label="Close printable summary"
+                  data-dialog-focus
                   className="rounded-xl p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 min-h-[40px] min-w-[40px] flex items-center justify-center"
                 >
                   <X className="h-5 w-5" />
@@ -598,7 +617,44 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
               </div>
             </div>
 
-            <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+            <section className="report-summary mt-5 border-b border-slate-200 pb-4 space-y-3">
+              <h4 className="text-base font-semibold">Operational summary</h4>
+              <p className="text-xs">
+                {reportStart && reportEnd ? `Reporting period ${formatFullTimestamp(reportStart.timestamp)} to ${formatFullTimestamp(reportEnd.timestamp)} PHT` : 'Reporting period unavailable'}
+                {' · '}{simulation ? 'Simulation data' : 'Station telemetry'}
+              </p>
+              <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+                <div><dt className="text-xs text-slate-600">Open alerts</dt><dd className="font-semibold">{openAlertCount}</dd></div>
+                <div><dt className="text-xs text-slate-600">Human activity sightings</dt><dd className="font-semibold">{humanSightings}</dd></div>
+                <div><dt className="text-xs text-slate-600">Physical damage sightings</dt><dd className="font-semibold">{damageSightings}</dd></div>
+                <div><dt className="text-xs text-slate-600">Gateway status</dt><dd className="font-semibold">{deviceStatus.status === 'ONLINE' ? 'Online' : 'Offline'}</dd></div>
+              </dl>
+              {reportEnd && (
+                <div className="text-xs">
+                  <h5 className="font-semibold mb-1">Latest recorded water conditions · {reportEnd.station_id}</h5>
+                  <p>{reportEnd.calibrated.ph.toFixed(2)} pH · {reportEnd.calibrated.salinity_ppt.toFixed(1)} ppt · {reportEnd.calibrated.water_temp_c.toFixed(1)} °C · {reportEnd.calibrated.water_level_cm.toFixed(1)} cm</p>
+                </div>
+              )}
+              <p className="text-xs"><strong>Recommended follow-up</strong> · {openAlertCount ? 'Verify open alerts and record field findings in the incident log.' : 'Continue routine checks and compare new station readings with the reporting period.'}</p>
+            </section>
+            {reportTide.length >= 2 && (
+              <figure className="report-water-chart mt-5 space-y-1">
+                <figcaption className="text-sm font-semibold text-slate-900">Recorded tide depth (cm) · {reportEnd?.station_id}</figcaption>
+                <div className="h-32 w-full">
+                  <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                    <LineChart data={reportTide} margin={{ left: 0, right: 24, top: 8, bottom: 4 }}>
+                      <CartesianGrid vertical={false} stroke="#d6dfd9" />
+                      <XAxis type="number" dataKey="timestamp" domain={['dataMin', 'dataMax']} minTickGap={24}
+                        tick={{ fontSize: 10, fill: '#435850' }} tickFormatter={(time) => formatManilaTime(new Date(time).toISOString())} />
+                      <YAxis width={34} tickCount={4} tick={{ fontSize: 10, fill: '#435850' }} />
+                      <Line dataKey="depth" stroke="#205f6b" strokeWidth={2} dot={false} isAnimationActive={false} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+                <p className="text-[11px] text-slate-600">Station readings during the reporting period · PHT</p>
+              </figure>
+            )}
+            <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
               <div className="rounded-xl border border-slate-200 p-4">
                 <span className="text-xs font-medium text-slate-500">Total Logged Alerts</span>
                 <p className="text-2xl font-bold font-mono text-slate-900 mt-1">
@@ -664,7 +720,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                           </td>
                           <td className="px-3 py-2 font-medium">{a.title}</td>
                           <td className="px-3 py-2 uppercase font-mono">{a.severity}</td>
-                          <td className="px-3 py-2 font-mono">{n?.status ?? 'Pending'}</td>
+                          <td className="px-3 py-2 font-mono">{notificationSummary(a.notifications)}</td>
                           <td className="px-3 py-2 font-mono text-right whitespace-nowrap">
                             {n ? `${n.latency_ms} ms` : '—'}
                           </td>
@@ -675,8 +731,11 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                 </table>
               </div>
             </div>
-          </div>
-        </div>
+            <section className="report-approval mt-8 grid grid-cols-2 gap-6 text-xs text-slate-600" aria-label="Report review">
+              <p className="border-t border-slate-400 pt-2">Prepared by · Name, signature and date</p>
+              <p className="border-t border-slate-400 pt-2">Reviewed by · Name, signature and date</p>
+            </section>
+        </DashboardDialog>
       )}
     </div>
   );

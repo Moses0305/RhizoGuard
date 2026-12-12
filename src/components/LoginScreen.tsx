@@ -4,6 +4,7 @@ import {
   Eye,
   EyeOff,
   LogIn,
+  MapPin,
   Moon,
   Sprout,
   Sun,
@@ -16,6 +17,10 @@ import {
   registerAccount,
 } from '../services/aiClient';
 import type { AuthSessionInfo, AuthStatusInfo, UserRole } from '../types/telemetry';
+import mangrovePhoto from '../assets/images/mangrove_healthy_canopy_1796843616248.jpg';
+import { DashboardDialog } from './DashboardDialog';
+import { AccountContactFields } from './AccountContactFields';
+import { EMPTY_ACCOUNT_CONTACTS } from '../utils/accountContacts';
 
 interface LoginScreenProps {
   theme: 'dark' | 'light';
@@ -43,6 +48,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [signupName, setSignupName] = useState('');
   const [signupUsername, setSignupUsername] = useState('');
+  const [signupContacts, setSignupContacts] = useState(EMPTY_ACCOUNT_CONTACTS);
   const [signupPassword, setSignupPassword] = useState('');
   const [signupConfirm, setSignupConfirm] = useState('');
   const [signupRole, setSignupRole] = useState<UserRole>('PERSONNEL');
@@ -91,6 +97,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     setSignupError(null);
     setSignupName('');
     setSignupUsername('');
+    setSignupContacts(EMPTY_ACCOUNT_CONTACTS);
     setSignupPassword('');
     setSignupConfirm('');
     setSignupInviteCode('');
@@ -125,6 +132,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     setSignupLoading(true);
     try {
       const res = await registerAccount({
+        ...signupContacts,
         displayName: signupName.trim(),
         username: signupUsername.trim(),
         password: signupPassword,
@@ -151,75 +159,37 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   };
 
   return (
-    <div className="min-h-screen coastal-canvas text-slate-900 dark:text-slate-100 flex flex-col">
-      {/* Subtle Top Right Theme Toggle */}
-      <header className="w-full max-w-6xl mx-auto px-4 sm:px-8 pt-5 flex items-center justify-end">
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          aria-label={
-            theme === 'dark'
-              ? 'Switch to Sunlit Estuary Daylight Mode'
-              : 'Switch to Mangrove Canopy Night Mode'
-          }
-          className="inline-flex items-center gap-2 rounded-xl border border-emerald-900/15 dark:border-teal-400/25 bg-white/90 dark:bg-[#0E262E] px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-emerald-50 dark:hover:bg-teal-950/60 transition-colors whitespace-nowrap"
-        >
-          {theme === 'dark' ? (
-            <>
-              <Sun className="h-4 w-4 text-amber-400 shrink-0" />
-              <span>Daylight Mode</span>
-            </>
-          ) : (
-            <>
-              <Moon className="h-4 w-4 text-emerald-800 shrink-0" />
-              <span>Canopy Night</span>
-            </>
-          )}
+    <div className="login-shell min-h-dvh coastal-canvas flex flex-col">
+      <header className="w-full max-w-6xl mx-auto px-4 sm:px-8 py-4 sm:py-6 flex items-center justify-between gap-4">
+        <div className="flex items-center gap-2.5">
+          <span className="brand-mark flex h-10 w-10 items-center justify-center"><Sprout className="h-5 w-5" /></span>
+          <p className="login-brand font-display text-2xl font-semibold">RhizoGuard</p>
+        </div>
+        <button type="button" onClick={onToggleTheme} aria-label={theme === 'dark' ? 'Switch to daylight mode' : 'Switch to night mode'}
+          className="secondary-action px-3 text-xs font-semibold">
+          {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          <span>{theme === 'dark' ? 'Daylight' : 'Night'}</span>
         </button>
       </header>
 
-      {/* Facebook-style Two-Column Login Layout */}
-      <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-8 py-8 sm:py-12 flex items-center">
-        <div className="w-full grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
-          {/* Left Column: Clean Brand & Site Intro */}
-          <section className="lg:col-span-6 space-y-5 text-center lg:text-left">
-            <div className="inline-flex items-center gap-3.5 justify-center lg:justify-start">
-              <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-600 to-teal-700 text-white shadow-md shrink-0">
-                <Sprout className="h-7 w-7" />
-              </div>
-              <h1 className="font-display text-4xl sm:text-5xl font-extrabold tracking-tight text-emerald-700 dark:text-emerald-400">
-                RhizoGuard
-              </h1>
-            </div>
-
-            <p className="text-lg sm:text-2xl font-medium text-slate-800 dark:text-slate-100 leading-snug max-w-xl mx-auto lg:mx-0">
-              Protect <em>Rhizophora apiculata</em> habitats, maintain estuarine water balance, and prevent mangrove destruction at{' '}
-              <span className="font-bold text-emerald-700 dark:text-teal-300">
-                Tawsan Mangrove Forest Ecopark
-              </span>
-              .
-            </p>
-
-            <div className="pt-2 flex flex-wrap justify-center lg:justify-start gap-2.5 text-xs text-slate-600 dark:text-slate-300">
-              <span className="rounded-lg border border-emerald-900/10 dark:border-teal-400/15 bg-white/60 dark:bg-[#0E262E]/70 px-3 py-1.5 font-medium">
-                Ranger · Patrol, Care &amp; Photo Protection
-              </span>
-              <span className="rounded-lg border border-emerald-900/10 dark:border-teal-400/15 bg-white/60 dark:bg-[#0E262E]/70 px-3 py-1.5 font-medium">
-                Admin · Station Command &amp; Conservation Setup
-              </span>
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 pt-3 pb-8 sm:py-10 flex items-center">
+        <div className="w-full grid grid-cols-1 md:grid-cols-2 gap-6 lg:gap-12 items-stretch">
+          <section className="login-scene order-2 md:order-1 p-6 sm:p-8 lg:p-10" aria-label="Mangrove sanctuary">
+            <img src={mangrovePhoto} alt="Mangrove canopy and exposed roots along a calm estuary" />
+            <div className="max-w-md">
+              <p className="flex items-center gap-1.5 text-sm font-medium text-emerald-100">
+                <MapPin className="h-4 w-4 shrink-0" /> Tawsan Mangrove Forest Ecopark
+              </p>
+              <p className="mt-3 font-display text-3xl lg:text-4xl leading-tight font-semibold text-balance">Mangrove sanctuary monitoring</p>
+              <p className="mt-2 text-sm leading-relaxed text-emerald-50">Track water conditions and field sightings to protect <em>Rhizophora apiculata</em>.</p>
             </div>
           </section>
 
-          {/* Right Column: Classic Facebook-style Login Card */}
-          <section className="lg:col-span-6 w-full max-w-md mx-auto">
-            <div className="rounded-2xl estuarine-glass p-6 sm:p-7 shadow-2xl space-y-5">
-              <div className="border-b border-emerald-900/10 dark:border-teal-400/15 pb-3">
-                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                  Conservation Staff Sign In
-                </h2>
-                <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
-                  Sign in with your Ranger or Admin account to monitor and protect the sanctuary.
-                </p>
+          <section className="order-1 md:order-2 w-full max-w-lg mx-auto self-center">
+            <div className="estuarine-glass p-5 sm:p-7 lg:p-8 space-y-5">
+              <div>
+                <h1 className="page-heading">Sign in to RhizoGuard</h1>
+                <p className="page-description mt-2">Use your Ranger or Admin account to access station telemetry and patrol tools.</p>
               </div>
 
               {noticeMsg && (
@@ -243,7 +213,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
               <form onSubmit={(e) => void handleAccountLogin(e)} className="space-y-3.5">
                   <div>
-                    <label htmlFor="login-username" className="sr-only">
+                    <label htmlFor="login-username" className="block mb-1.5 text-sm font-semibold">
                       Email or username
                     </label>
                     <input
@@ -252,13 +222,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       autoComplete="username"
                       value={username}
                       onChange={(e) => setUsername(e.target.value)}
-                      placeholder="Email or username"
                       className="w-full rounded-xl border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#07171C] px-4 py-3 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                     />
                   </div>
 
                   <div className="relative">
-                    <label htmlFor="login-password" className="sr-only">
+                    <label htmlFor="login-password" className="block mb-1.5 text-sm font-semibold">
                       Password
                     </label>
                     <input
@@ -267,14 +236,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       autoComplete="current-password"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Password"
                       className="w-full rounded-xl border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#07171C] pl-4 pr-11 py-3 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                     />
                     <button
                       type="button"
                       onClick={() => setShowPassword((prev) => !prev)}
                       aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-1"
+                      className="absolute right-1 bottom-0.5 w-11 inline-grid place-items-center rounded-lg text-[var(--muted)]"
                     >
                       {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     </button>
@@ -283,7 +251,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   <button
                     type="submit"
                     disabled={loading}
-                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-3 text-base font-bold text-white shadow-sm disabled:opacity-60 transition-colors min-h-[48px]"
+                    className="primary-action w-full px-4 py-3 text-sm font-bold disabled:opacity-60"
                   >
                     <LogIn className="h-4 w-4" />
                     <span>{loading ? 'Logging in...' : 'Log In'}</span>
@@ -299,7 +267,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     <button
                       type="button"
                       onClick={handleOpenCreateModal}
-                      className="inline-flex items-center justify-center gap-2 rounded-xl bg-teal-700 hover:bg-teal-600 dark:bg-teal-600 dark:hover:bg-teal-500 px-6 py-3 text-sm font-bold text-white shadow-xs transition-colors min-h-[44px]"
+                      className="secondary-action w-full px-4 text-sm font-semibold"
                     >
                       <UserPlus className="h-4 w-4" />
                       <span>Create new account</span>
@@ -308,22 +276,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 </form>
             </div>
 
-            <p className="mt-4 text-center text-xs text-slate-500 dark:text-slate-400">
-              <strong>Tawsan Mangrove Forest Ecopark</strong> · Station RHIZO-STN-01
-            </p>
+            <p className="mt-4 text-center text-xs text-[var(--muted)]">Station RHIZO-STN-01</p>
           </section>
         </div>
       </main>
 
-      {/* Facebook-style "Create a new account" Modal */}
       {showCreateModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="signup-modal-title"
-        >
-          <div className="w-full max-w-md rounded-2xl bg-[#EFF6F4] dark:bg-[#0B2027] border border-emerald-900/15 dark:border-teal-400/25 shadow-2xl overflow-hidden">
+        <DashboardDialog titleId="signup-modal-title" onClose={() => setShowCreateModal(false)} width="max-w-md">
             <div className="flex items-start justify-between border-b border-emerald-900/10 dark:border-teal-400/15 px-6 py-4">
               <div>
                 <h2
@@ -333,14 +292,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   Create a new account
                 </h2>
                 <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
-                  It&apos;s quick and easy.
+                  Register as a Ranger or Admin.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setShowCreateModal(false)}
                 aria-label="Close create account modal"
-                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-white/10"
+                data-dialog-focus
+                className="icon-control"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -380,6 +340,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   className="w-full rounded-xl border border-slate-300 dark:border-teal-400/25 bg-white dark:bg-[#07171C] px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
               </div>
+
+              <AccountContactFields value={signupContacts} onChange={setSignupContacts} disabled={signupLoading} />
+              <p className="text-xs text-[var(--muted)]">Choose the station where you work. Your station’s alert contacts are managed separately.</p>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -477,8 +440,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 {signupLoading ? 'Creating account...' : 'Sign Up'}
               </button>
             </form>
-          </div>
-        </div>
+        </DashboardDialog>
       )}
     </div>
   );

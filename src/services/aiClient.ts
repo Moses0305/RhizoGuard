@@ -9,6 +9,7 @@ import type {
   AuthStatusInfo,
   CalibrationConfig,
   IncidentAlert,
+  LguNotificationRecord,
   MangroveHealthStatus,
   PixelColorMetrics,
   RegisteredAccountSummary,
@@ -93,6 +94,10 @@ async function parseApiJson<T>(res: Response): Promise<{
   }
 }
 
+import { validateAccountContacts, type AccountContacts, type StationContact } from '../utils/accountContacts';
+import type { AlertDeliveryChannel, AlertDraftRecipient } from '../utils/alertMessage';
+import { STATIONS, getStationId, type StationId } from '../utils/stations';
+
 // Browser-local fallback accounts & audit logs used ONLY on purely static/offline hosts where /api is unavailable.
 // Passwords use PBKDF2-SHA256 verification; no plaintext passcodes or server secrets live in client code.
 const STATIC_ACCOUNTS_KEY = 'rhizoguard_static_accounts_v1';
@@ -100,6 +105,7 @@ const STATIC_AUDIT_KEY = 'rhizoguard_static_audit_v1';
 
 interface LocalStaticAccount {
   id: string;
+  contacts?: AccountContacts;
   displayName: string;
   username: string;
   role: 'ADMIN' | 'PERSONNEL';
@@ -251,11 +257,13 @@ export async function registerAccount(params: {
   password: string;
   role: UserRole;
   inviteCode?: string;
-}): Promise<{
+} & AccountContacts): Promise<{
   ok: boolean;
   error?: string;
   account?: RegisteredAccountSummary;
 }> {
+  const contacts = validateAccountContacts(params);
+  if (!contacts.ok) return contacts;
   try {
     const res = await fetch(apiUrl('/api/auth/register'), {
       method: 'POST',
@@ -293,6 +301,7 @@ export async function registerAccount(params: {
       id: `loc-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       displayName,
       username: normalizedUser,
+      contacts: contacts.contacts,
       role: params.role === 'ADMIN' ? 'ADMIN' : 'PERSONNEL',
       saltHex,
       hashHex,
@@ -305,6 +314,7 @@ export async function registerAccount(params: {
         id: created.id,
         displayName: created.displayName,
         username: created.username,
+        stationId: created.contacts?.stationId,
         role: created.role,
         createdAt: created.createdAt,
       },
@@ -312,6 +322,74 @@ export async function registerAccount(params: {
   } catch {
     return { ok: false, error: 'Unable to reach RhizoGuard registration server.' };
   }
+}
+
+
+import { scanPeople } from './personDetector';
+import { applyPersonScan, isPersonBox, type PersonScan } from '../utils/personScan';
+
+type ContactProfileResult = { ok: boolean; contacts?: AccountContacts | null; error?: string };
+
+export async function accountNotificationProfile(contacts?: AccountContacts, accountId?: string): Promise<ContactProfileResult> {
+  const path = accountId
+    ? '/api/auth/accounts/' + encodeURIComponent(accountId) + '/notification-profile'
+    : '/api/auth/notification-profile';
+  try {
+    const response = await fetch(apiUrl(path), {
+      method: contacts ? 'PATCH' : 'GET',
+      headers: buildAuthHeaders(contacts ? { 'Content-Type': 'application/json' } : undefined),
+      body: contacts ? JSON.stringify(contacts) : undefined,
+    });
+    const parsed = await parseApiJson<ContactProfileResult>(response);
+    if (parsed.data) return parsed.data;
+  } catch {
+    // Server profiles remain on the server, including during an outage.
+  }
+  return { ok: false, error: 'Connect to the RhizoGuard server to manage notification contacts.' };
+}
+
+
+type StationContactsResult = { ok: boolean; contacts?: StationContact[]; revision?: string; error?: string };
+
+export async function stationNotificationContacts(
+  stationId: StationId,
+  update?: { contacts: StationContact[]; revision: string },
+): Promise<StationContactsResult> {
+  try {
+    const response = await fetch(apiUrl('/api/auth/stations/' + encodeURIComponent(stationId) + '/contacts'), {
+      method: update ? 'PATCH' : 'GET',
+      headers: buildAuthHeaders(update ? { 'Content-Type': 'application/json' } : undefined),
+      body: update ? JSON.stringify(update) : undefined,
+    });
+    const parsed = await parseApiJson<StationContactsResult>(response);
+    if (parsed.data) return parsed.data;
+  } catch {
+    // Roster edits require the server.
+  }
+  return { ok: false, error: 'Connect to the RhizoGuard server to manage station contacts.' };
+}
+
+type AlertDispatchResult = {
+  ok: boolean;
+  error?: string;
+  missingStationContacts?: StationId;
+  records?: LguNotificationRecord[];
+  drafts?: AlertDraftRecipient[];
+};
+
+export async function notifyAlertContacts(alertId: string, channel?: AlertDeliveryChannel): Promise<AlertDispatchResult> {
+  try {
+    const response = await fetch(apiUrl('/api/telemetry/alerts/' + encodeURIComponent(alertId) + '/notify'), {
+      method: 'POST',
+      headers: buildAuthHeaders(channel ? { 'Content-Type': 'application/json' } : undefined),
+      body: channel ? JSON.stringify({ channel }) : undefined,
+    });
+    const parsed = await parseApiJson<AlertDispatchResult>(response);
+    if (parsed.data) return parsed.data;
+  } catch {
+    // Notifications require the server. The browser cannot confirm delivery during an outage.
+  }
+  return { ok: false, error: 'Connect to the RhizoGuard server to send notifications.' };
 }
 
 export async function loginWithAccount(params: {
@@ -367,6 +445,7 @@ export async function loginWithAccount(params: {
       role: account.role,
       displayName: account.displayName,
       username: account.username,
+      stationId: account.contacts?.stationId,
       landingTab: account.role === 'PERSONNEL' ? 'alerts' : 'overview',
       issuedAt: new Date().toISOString(),
       expiresAt: new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString(),
@@ -422,6 +501,7 @@ export async function fetchTelemetryState(): Promise<{
   ok: boolean;
   readings?: SensorReading[];
   captures?: VisionCapture[];
+  deletedCaptureIds?: string[];
   alerts?: IncidentAlert[];
   auditLogs?: AuditLogEntry[];
   deviceStatus?: StationDeviceStatus;
@@ -433,6 +513,7 @@ export async function fetchTelemetryState(): Promise<{
       ok: boolean;
       readings?: SensorReading[];
       captures?: VisionCapture[];
+      deletedCaptureIds?: string[];
       alerts?: IncidentAlert[];
       auditLogs?: AuditLogEntry[];
       deviceStatus?: StationDeviceStatus;
@@ -467,6 +548,7 @@ export async function fetchRegisteredAccounts(): Promise<RegisteredAccountSummar
       displayName: a.displayName,
       username: a.username,
       role: a.role,
+      stationId: a.contacts?.stationId,
       createdAt: a.createdAt,
     }));
   }
@@ -630,22 +712,12 @@ function buildOfflineFallbackAssessment(
   provider: AiProviderTarget,
   capture?: VisionCapture
 ): AiAnalysisResult {
-  const effectiveProvider: 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5' =
-    provider === 'gemini-4-hydrogen'
-      ? 'gemini-4-hydrogen'
-      : provider === 'claude-opus-5.5'
-        ? 'claude-opus-5.5'
-        : 'gpt-astra';
-  const model =
-    effectiveProvider === 'gemini-4-hydrogen'
-      ? 'gemini-4-hydrogen'
-      : effectiveProvider === 'claude-opus-5.5'
-        ? 'claude-opus-5-5'
-        : 'gpt-astra';
-  const phVal = (capture?.sensor_snapshot.ph ?? 7.4).toFixed(2);
-  const salVal = (capture?.sensor_snapshot.salinity_ppt ?? 23.0).toFixed(1);
-  const tempVal = (capture?.sensor_snapshot.water_temp_c ?? 28.0).toFixed(1);
-  const tideVal = (capture?.sensor_snapshot.water_level_cm ?? 70.0).toFixed(1);
+  const effectiveProvider = provider === 'auto' ? 'local' : provider;
+  const model = effectiveProvider === 'local' ? 'rhizoguard-telemetry' : effectiveProvider;
+  const phVal = (capture?.sensor_snapshot?.ph ?? 7.4).toFixed(2);
+  const salVal = (capture?.sensor_snapshot?.salinity_ppt ?? 23.0).toFixed(1);
+  const tempVal = (capture?.sensor_snapshot?.water_temp_c ?? 28.0).toFixed(1);
+  const tideVal = (capture?.sensor_snapshot?.water_level_cm ?? 70.0).toFixed(1);
   const statusLabel = capture
     ? formatHealthStatusLabel(capture.mangrove_status)
     : 'Sanctuary Telemetry Active';
@@ -658,9 +730,8 @@ function buildOfflineFallbackAssessment(
     provider: effectiveProvider,
     model,
     latency_ms: 4,
-    integration_status: 'server_key_required',
-    status_note:
-      'Offline on-device synthesis active (no AI subscription or internet required). Add API Secrets when ready for live cloud inference.',
+    integration_status: effectiveProvider === 'local' ? 'local' : 'server_key_required',
+    status_note: 'This summary was generated by RhizoGuard’s built-in rules.',
     summary: capture
       ? `${statusLabel} (${getCertaintyLabel(capture.confidence)}) recorded alongside balanced brackish water (pH ${phVal}, ${salVal} ppt).`
       : `Rhizophora apiculata telemetry operating normally (pH ${phVal}, ${salVal} ppt, ${tideVal} cm tide).`,
@@ -818,6 +889,7 @@ export interface PhotoPredictionPreview {
   leafCount?: number;
   canopyCoveragePct?: number;
   humanDetected?: boolean;
+  personScan?: PersonScan;
   physicalDamageDetected?: boolean;
   assessment?: AiAssessmentRecord;
   aiAnalysis?: AiAnalysisResult;
@@ -828,6 +900,7 @@ export async function analyzePlantPhotoPreview(params: {
   notes?: string;
   provider?: AiProviderTarget;
   pixelMetrics?: PixelColorMetrics | null;
+  localOnly?: boolean;
 }): Promise<PhotoPredictionPreview> {
   const trimmedImage = params.imageDataUrl.trim();
   const isSafeImage = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(
@@ -838,12 +911,13 @@ export async function analyzePlantPhotoPreview(params: {
     return { ok: false, error: 'Please upload a valid PNG, JPEG, or WebP photo under 2 MB.' };
   }
 
+  const personScan = await scanPeople(trimmedImage);
   const metrics =
     params.pixelMetrics !== undefined
       ? params.pixelMetrics
       : await extractImagePixelMetricsFromUrl(trimmedImage);
 
-  if (!activeAuthToken?.startsWith('local-static-')) {
+  if (!params.localOnly && !activeAuthToken?.startsWith('local-static-')) {
     try {
       const res = await fetch(apiUrl('/api/captures/analyze-photo'), {
         method: 'POST',
@@ -857,13 +931,14 @@ export async function analyzePlantPhotoPreview(params: {
       });
       const parsed = await parseApiJson<PhotoPredictionPreview>(res);
       if (!parsed.apiUnavailable && parsed.data) {
-        return parsed.data;
+        return { ...parsed.data, personScan, humanDetected: parsed.data.humanDetected || Boolean(personScan?.detections.length) };
       }
     } catch {
       // Fall through to edge pixel classifier when /api is unreachable
     }
   }
 
+  if (!metrics && !isAssetSample) return { ok: false, error: 'The photo could not be analyzed. Try a clear JPEG, PNG, or WebP.' };
   const edge = classifyMangroveFromPixels(metrics, {
     imageUrl: trimmedImage,
     notes: params.notes,
@@ -900,14 +975,19 @@ export async function analyzePlantPhotoPreview(params: {
     discolorationScore: edge.discoloration_score,
     leafCount: edge.leaf_count,
     canopyCoveragePct: edge.canopy_coverage_pct,
-    humanDetected: edge.human_detected,
+    humanDetected: edge.human_detected || Boolean(personScan?.detections.length),
+    personScan,
     physicalDamageDetected: edge.physical_damage_detected,
     assessment,
     aiAnalysis: {
-      ...buildOfflineFallbackAssessment(params.provider ?? 'gemini-4-hydrogen'),
+      ...buildOfflineFallbackAssessment('local'),
       model: modelVersion,
       summary: edge.summary,
       visual_indicator_summary: edge.visual_indicators.join(' · '),
+      recommended_actions: [
+        getRecommendedAction(edge.mangrove_status),
+        'Take a follow-up photo from the same angle and compare the canopy and leaf color.',
+      ],
       urgency_level: edge.physical_damage_detected
         ? 'urgent'
         : edge.predicted_condition === 'UNHEALTHY'
@@ -919,6 +999,9 @@ export async function analyzePlantPhotoPreview(params: {
 
 export async function uploadPlantPhoto(params: {
   imageDataUrl: string;
+  stationId?: string;
+  sensorSnapshot?: SensorReading['calibrated'];
+  personScan?: PersonScan;
   plantCondition?: 'AUTO' | 'HEALTHY' | 'UNHEALTHY';
   mangroveStatus?: 'HEALTHY' | 'LEAF_DISCOLORATION' | 'LEAF_LOSS' | 'PHYSICAL_DAMAGE' | 'CANOPY_CHANGE';
   notes?: string;
@@ -947,8 +1030,10 @@ export async function uploadPlantPhoto(params: {
       ? params.pixelMetrics
       : await extractImagePixelMetricsFromUrl(trimmedImage);
 
+  const personScan = params.personScan ?? await scanPeople(trimmedImage);
   const requestBody: Record<string, unknown> = {
     imageDataUrl: trimmedImage,
+    personScan,
     notes: params.notes,
     provider: params.provider ?? 'auto',
     pixelMetrics: metrics,
@@ -1030,7 +1115,7 @@ export async function uploadPlantPhoto(params: {
 
   const capture: VisionCapture = {
     id: captureId,
-    station_id: 'RHIZO-STN-01',
+    station_id: getStationId(params.stationId) ?? STATIONS[0].id,
     timestamp: nowIso,
     event_type: `AI_AUTO_UPLOAD_${status}`,
     mangrove_status: status,
@@ -1039,7 +1124,8 @@ export async function uploadPlantPhoto(params: {
     discoloration_score: edge.discoloration_score,
     leaf_count: edge.leaf_count,
     canopy_coverage_pct: edge.canopy_coverage_pct,
-    human_detected: edge.human_detected,
+    human_detected: edge.human_detected || Boolean(personScan?.detections.length),
+    person_scan_model: personScan?.model,
     physical_damage_detected: status === 'PHYSICAL_DAMAGE' || edge.physical_damage_detected,
     detections: [
       {
@@ -1048,6 +1134,7 @@ export async function uploadPlantPhoto(params: {
         confidence: edge.confidence,
         bbox: [90, 75, 550, 410],
       },
+      ...(personScan?.detections ?? []),
     ],
     image_url: trimmedImage,
     verification_status: 'Unverified',
@@ -1058,27 +1145,16 @@ export async function uploadPlantPhoto(params: {
     uploaded_by_role: activeStaticActor?.role ?? 'PERSONNEL',
     plant_condition: predictedCondition,
     upload_notes: params.notes?.trim() || undefined,
-    sensor_snapshot: {
-      ph: 7.4,
-      ec_ms_cm: 36.2,
-      salinity_ppt: 22.8,
-      water_temp_c: 28.1,
-      water_level_cm: 68.5,
-    },
+    sensor_snapshot: params.sensorSnapshot,
     ai_assessment: aiAssessment,
   };
 
-  const aiAnalysis =
-    predictedCondition === 'UNHEALTHY'
-      ? {
-          ...buildOfflineFallbackAssessment(params.provider ?? 'gemini-4-hydrogen', capture),
-          model: modelVersion,
-          summary: edge.summary,
-        }
-      : undefined;
-  if (aiAnalysis) {
-    capture.ai_care_tips = aiAnalysis;
-  }
+  const aiAnalysis = {
+    ...buildOfflineFallbackAssessment('local', capture),
+    model: modelVersion,
+    summary: edge.summary,
+  };
+  capture.ai_care_tips = aiAnalysis;
 
   appendLocalStaticAuditLog({
     actor_role: activeStaticActor?.role ?? 'PERSONNEL',
@@ -1101,10 +1177,12 @@ export async function uploadPlantPhoto(params: {
 export async function updatePlantCapture(
   captureId: string,
   params: {
-    plantCondition: 'HEALTHY' | 'UNHEALTHY';
+    plantCondition?: 'HEALTHY' | 'UNHEALTHY';
     mangroveStatus?: 'HEALTHY' | 'LEAF_DISCOLORATION' | 'LEAF_LOSS' | 'PHYSICAL_DAMAGE' | 'CANOPY_CHANGE';
     notes?: string;
     imageDataUrl?: string;
+    personScan?: PersonScan;
+    imageFingerprint?: string;
     provider?: AiProviderTarget;
   },
   existingCapture?: VisionCapture
@@ -1115,6 +1193,8 @@ export async function updatePlantCapture(
   aiAnalysis?: AiAnalysisResult;
   auditLogs?: AuditLogEntry[];
 }> {
+  let replacementMetrics: PixelColorMetrics | null = null;
+  let personScan = params.personScan;
   if (params.imageDataUrl) {
     const trimmed = params.imageDataUrl.trim();
     const isDataUrl = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed);
@@ -1122,6 +1202,9 @@ export async function updatePlantCapture(
     if ((!isDataUrl && !isAssetImg) || trimmed.length > 2_800_000) {
       return { ok: false, error: 'Please select a valid PNG, JPEG, or WebP photo under 2 MB.' };
     }
+    replacementMetrics = await extractImagePixelMetricsFromUrl(trimmed);
+    personScan ??= await scanPeople(trimmed);
+    if (!replacementMetrics && !isAssetImg) return { ok: false, error: 'The replacement photo could not be analyzed.' };
   }
 
   if (!activeAuthToken?.startsWith('local-static-')) {
@@ -1129,7 +1212,7 @@ export async function updatePlantCapture(
       const res = await fetch(apiUrl(`/api/captures/${encodeURIComponent(captureId)}`), {
         method: 'PATCH',
         headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(params),
+        body: JSON.stringify({ ...params, personScan, pixelMetrics: replacementMetrics }),
       });
       const parsed = await parseApiJson<{
         ok: boolean;
@@ -1146,7 +1229,68 @@ export async function updatePlantCapture(
     }
   }
 
-  const isHealthy = params.plantCondition === 'HEALTHY';
+  if (params.imageDataUrl && existingCapture) {
+    const preview = await analyzePlantPhotoPreview({
+      imageDataUrl: params.imageDataUrl,
+      notes: params.notes,
+      localOnly: true,
+      pixelMetrics: replacementMetrics,
+    });
+    if (!preview.ok || !preview.predictedCondition || !preview.mangroveStatus) {
+      return { ok: false, error: preview.error ?? 'The replacement photo could not be analyzed.' };
+    }
+    const assessment = preview.assessment ? { ...preview.assessment, capture_id: captureId } : undefined;
+    const capture: VisionCapture = {
+      ...existingCapture,
+      image_url: params.imageDataUrl.trim(),
+      plant_condition: preview.predictedCondition,
+      mangrove_status: preview.mangroveStatus,
+      discoloration_score: preview.discolorationScore,
+      leaf_count: preview.leafCount,
+      canopy_coverage_pct: preview.canopyCoveragePct,
+      confidence: preview.confidence ?? existingCapture.confidence,
+      model_version: preview.modelVersion,
+      human_detected: Boolean(preview.humanDetected),
+      person_scan_model: personScan?.model,
+      physical_damage_detected: Boolean(preview.physicalDamageDetected),
+      detections: personScan?.detections ?? [],
+      verification_status: 'Unverified',
+      verification_notes: params.notes?.trim() || undefined,
+      upload_notes: params.notes?.trim() || undefined,
+      ai_assessment: assessment,
+      ai_care_tips: preview.aiAnalysis,
+    };
+    appendLocalStaticAuditLog({
+      actor_role: activeStaticActor?.role ?? 'PERSONNEL',
+      actor_name: activeStaticActor?.displayName ?? 'Field Ranger',
+      actor_username: activeStaticActor?.username,
+      action: 'EDIT_PLANT_PHOTO',
+      target: captureId,
+      details: `Replaced photo and saved a new ${capture.plant_condition} assessment.`,
+    });
+    return { ok: true, capture, aiAnalysis: preview.aiAnalysis, auditLogs: readLocalStaticAuditLogs() };
+  }
+
+  if (params.imageFingerprint && personScan && existingCapture) {
+    return { ok: true, capture: applyPersonScan(existingCapture, personScan) };
+  }
+
+  if (!params.plantCondition && !params.mangroveStatus && existingCapture) {
+    const notes = params.notes?.trim() || undefined;
+    const capture = { ...existingCapture, upload_notes: notes, verification_notes: notes };
+    appendLocalStaticAuditLog({
+      actor_role: activeStaticActor?.role ?? 'PERSONNEL',
+      actor_name: activeStaticActor?.displayName ?? 'Field Ranger',
+      actor_username: activeStaticActor?.username,
+      action: 'EDIT_PLANT_PHOTO',
+      target: captureId,
+      details: 'Updated photo observation notes.',
+    });
+    return { ok: true, capture, aiAnalysis: capture.ai_care_tips, auditLogs: readLocalStaticAuditLogs() };
+  }
+
+  const plantCondition = params.plantCondition ?? existingCapture?.plant_condition ?? 'HEALTHY';
+  const isHealthy = plantCondition === 'HEALTHY';
   const nextStatus = isHealthy
     ? 'HEALTHY'
     : params.mangroveStatus && params.mangroveStatus !== 'HEALTHY'
@@ -1180,7 +1324,7 @@ export async function updatePlantCapture(
     ...base,
     mangrove_status: nextStatus,
     physical_damage_detected: nextStatus === 'PHYSICAL_DAMAGE',
-    plant_condition: params.plantCondition,
+    plant_condition: plantCondition,
     image_url: params.imageDataUrl ? params.imageDataUrl.trim() : base.image_url,
     upload_notes: cleanNotes || undefined,
     verification_notes: cleanNotes || base.verification_notes,
@@ -1193,8 +1337,9 @@ export async function updatePlantCapture(
       {
         label: isHealthy ? 'healthy_rhizophora_baseline' : nextStatus.toLowerCase(),
         confidence: base.confidence ?? 1.0,
-        bbox: base.detections[0]?.bbox ?? [70, 55, 570, 425],
+        bbox: base.detections.find((box) => !isPersonBox(box))?.bbox ?? [70, 55, 570, 425],
       },
+      ...base.detections.filter(isPersonBox),
     ],
   };
 
@@ -1218,6 +1363,13 @@ export async function updatePlantCapture(
     aiAnalysis,
     auditLogs: readLocalStaticAuditLogs(),
   };
+}
+
+export async function rescanSightingPeople(capture: VisionCapture) {
+  const personScan = await scanPeople(capture.image_url);
+  if (!personScan) return { ok: false, error: 'Person detection is unavailable for this photo. Check your connection and try again.' };
+  const imageFingerprint = await sha256Hex(capture.image_url);
+  return updatePlantCapture(capture.id, { personScan, imageFingerprint }, capture);
 }
 
 export async function deletePlantCapture(captureId: string): Promise<{
@@ -1285,6 +1437,7 @@ export function subscribeTelemetryStream(
     'capture_updated',
     'capture_deleted',
     'alert_created',
+    'alert_notification',
     'audit_updated',
     'alert_acknowledged',
     'thresholds_updated',

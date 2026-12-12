@@ -4,6 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
 import { markDeviceOffline } from './src/server/aiBridge.ts';
+import { openAuthDatabase } from './src/server/authDatabase.ts';
+import { openCaptureDeletions } from './src/server/captureDeletions.ts';
 import { createRhizoGuardApp } from './src/server/createApp.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -13,6 +15,8 @@ const isProduction = process.env.NODE_ENV === 'production';
 const { app, store, broadcastSseEvent } = createRhizoGuardApp({
   isServerless: false,
   port: PORT,
+  authDatabase: openAuthDatabase(path.join(__dirname, '.rhizoguard', 'accounts.sqlite')),
+  captureDeletions: openCaptureDeletions(path.join(__dirname, '.rhizoguard', 'capture-deletions.sqlite')),
 });
 
 async function startServer() {

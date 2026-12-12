@@ -1,3 +1,166 @@
+// src/server/alertDelivery.ts
+import { randomUUID } from "node:crypto";
+
+// src/server/gmailAlertSender.ts
+import nodemailer from "nodemailer";
+function createGmailAlertSender(env) {
+  const user = env.RHIZOGUARD_GMAIL_USER?.trim();
+  const pass = env.RHIZOGUARD_GMAIL_APP_PASSWORD?.replace(/\s/g, "");
+  if (!user || !/^[a-z0-9][a-z0-9._+-]*@(?:gmail|googlemail)\.com$/i.test(user) || !pass || !/^[a-z0-9]{16}$/i.test(pass)) return void 0;
+  const transport = nodemailer.createTransport({
+    host: "smtp.gmail.com",
+    port: 465,
+    secure: true,
+    auth: { user, pass },
+    connectionTimeout: 8e3,
+    greetingTimeout: 8e3,
+    socketTimeout: 12e3,
+    disableFileAccess: true,
+    disableUrlAccess: true
+  });
+  return {
+    verify: () => transport.verify(),
+    async send(to, subject, text) {
+      const result = await transport.sendMail({ from: { name: "RhizoGuard", address: user }, to, subject, text });
+      return result.accepted.some((address) => address.toLowerCase() === to.toLowerCase());
+    }
+  };
+}
+
+// src/utils/alertMessage.ts
+function buildAlertMessage(alert, accountStationId) {
+  const title = alert.title.replace(/[\r\n]+/g, " ").slice(0, 125);
+  const subject = "RhizoGuard " + alert.severity + " alert: " + title;
+  const body = [
+    subject,
+    "Source station: " + alert.station_id,
+    ...accountStationId ? ["Account station: " + accountStationId] : [],
+    "Alert ID: " + alert.id,
+    "Recorded: " + alert.timestamp,
+    "Source: " + alert.source,
+    alert.description
+  ].join("\n");
+  return { subject, body, smsBody: body.slice(0, 720) };
+}
+
+// src/server/alertDelivery.ts
+var ALERT_CHANNELS = ["Email", "SMS"];
+function createAlertDelivery(env, alert, contacts, accountStationId) {
+  const { RESEND_API_KEY, RHIZOGUARD_ALERT_EMAIL_FROM, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN } = env;
+  const service = env.TWILIO_MESSAGING_SERVICE_SID?.trim();
+  const from = env.TWILIO_FROM_NUMBER?.trim();
+  const sender = service ? { MessagingServiceSid: service } : from && /^\+[1-9]\d{7,14}$/.test(from) ? { From: from } : void 0;
+  const { subject, body, smsBody } = buildAlertMessage(alert, accountStationId);
+  const channels = {};
+  const gmail = createGmailAlertSender(env);
+  if (gmail) {
+    channels.Email = async () => ({ accepted: await gmail.send(contacts.gmail, subject, body) });
+  } else if (RESEND_API_KEY && RHIZOGUARD_ALERT_EMAIL_FROM) {
+    channels.Email = async () => providerResult("Email", await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + RESEND_API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ from: RHIZOGUARD_ALERT_EMAIL_FROM, to: [contacts.gmail], subject, text: body }),
+      signal: AbortSignal.timeout(8e3),
+      redirect: "error"
+    }));
+  }
+  if (/^AC[a-f\d]{32}$/i.test(TWILIO_ACCOUNT_SID ?? "") && TWILIO_AUTH_TOKEN && sender) {
+    const token = Buffer.from(TWILIO_ACCOUNT_SID + ":" + TWILIO_AUTH_TOKEN).toString("base64");
+    channels.SMS = async () => providerResult("SMS", await fetch("https://api.twilio.com/2010-04-01/Accounts/" + TWILIO_ACCOUNT_SID + "/Messages.json", {
+      method: "POST",
+      headers: { Authorization: "Basic " + token, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...sender, To: contacts.phone, Body: smsBody }),
+      signal: AbortSignal.timeout(8e3),
+      redirect: "error"
+    }));
+  }
+  return channels;
+}
+async function providerResult(channel, response) {
+  if (!response.ok) return { accepted: false, httpStatus: response.status };
+  const result = await response.json();
+  const accepted = channel === "Email" ? Boolean(result.id) : Boolean(result.sid) && result.status !== "failed" && result.status !== "undelivered";
+  return { accepted, httpStatus: response.status };
+}
+async function sendAlertChannel(alertId, channel, request, recipient) {
+  const start = performance.now();
+  let status = "Failed";
+  let httpStatus;
+  try {
+    const result = await request();
+    httpStatus = result.httpStatus;
+    if (result.accepted) status = "Sent";
+  } catch {
+  }
+  return {
+    id: randomUUID(),
+    alert_id: alertId,
+    channel,
+    recipient,
+    dispatched_at: (/* @__PURE__ */ new Date()).toISOString(),
+    status,
+    latency_ms: Math.round(performance.now() - start),
+    http_status: httpStatus
+  };
+}
+
+// src/utils/stations.ts
+var STATIONS = [
+  { id: "RHIZO-STN-01", label: "Station 01" },
+  { id: "RHIZO-STN-02", label: "Station 02" }
+];
+function getStationId(value) {
+  const id = typeof value === "string" ? value.trim().toUpperCase() : "";
+  return STATIONS.find((station) => station.id === id)?.id;
+}
+
+// src/utils/accountContacts.ts
+function validateNotificationContact(input) {
+  const gmail = typeof input.gmail === "string" ? input.gmail.trim().toLowerCase() : "";
+  let phone = typeof input.phone === "string" ? input.phone.trim().replace(/[ ()-]/g, "") : "";
+  if (/^09\d{9}$/.test(phone)) phone = "+63" + phone.slice(1);
+  if (!/^[a-z0-9]+(?:\.[a-z0-9]+)*(?:\+[a-z0-9._-]+)?@gmail\.com$/.test(gmail) || gmail.length > 254) {
+    return { ok: false, error: "Enter a valid Gmail address ending in @gmail.com." };
+  }
+  if (!/^\+[1-9]\d{7,14}$/.test(phone)) {
+    return { ok: false, error: "Enter a mobile number with its country code, or a Philippine number beginning with 09." };
+  }
+  return { ok: true, contact: { gmail, phone } };
+}
+function validateAccountContacts(input) {
+  const stationId = getStationId(input.stationId);
+  if (!stationId) return { ok: false, error: "Choose Station 01 or Station 02." };
+  const recipient = validateNotificationContact(input);
+  if (!recipient.ok) return recipient;
+  return { ok: true, contacts: { stationId, ...recipient.contact } };
+}
+
+// src/server/stationContacts.ts
+import { createHash } from "node:crypto";
+function stationContactRevision(contacts) {
+  return createHash("sha256").update(JSON.stringify(contacts)).digest("hex");
+}
+function validateStationContacts(input) {
+  if (!Array.isArray(input)) return { ok: false, error: "Provide a contact list for this station." };
+  const contacts = [];
+  const emails = /* @__PURE__ */ new Set();
+  const phones = /* @__PURE__ */ new Set();
+  for (const row of input) {
+    const name = typeof row?.name === "string" ? row.name.trim() : "";
+    if (!name || name.length > 80) return { ok: false, error: "Enter a name for each contact (up to 80 characters)." };
+    const result = validateNotificationContact(row);
+    if (!result.ok) return result;
+    const { gmail, phone } = result.contact;
+    if (emails.has(gmail) || phones.has(phone)) {
+      return { ok: false, error: "Each contact at a station must have a different Gmail address and mobile number." };
+    }
+    emails.add(gmail);
+    phones.add(phone);
+    contacts.push({ name, ...result.contact });
+  }
+  return { ok: true, contacts };
+}
+
 // src/server/createApp.ts
 import fs2 from "node:fs";
 import os from "node:os";
@@ -132,7 +295,7 @@ function evaluateVisionThreat(capture) {
       shouldAlert: true,
       severity: "observation",
       title: "Human Presence Observation",
-      description: `Raspberry Pi 5 visual detector logged human activity near Rhizophora apiculata (${pct}% confidence). Observation only \u2014 no identity tracking or automatic threat status.`
+      description: `A person was detected near Rhizophora apiculata (${pct}% confidence). Review the activity in the photo before determining a cause or threat.`
     };
   }
   if (capture.physical_damage_detected || capture.mangrove_status === "PHYSICAL_DAMAGE") {
@@ -171,6 +334,7 @@ function shouldDebounceAlert(existingAlerts, matchKey, timestampIso, cooldownMin
   if (Number.isNaN(targetMs)) return false;
   const windowMs = cooldownMinutes * 60 * 1e3;
   return existingAlerts.some((a) => {
+    if (matchKey.station_id && a.station_id !== matchKey.station_id) return false;
     const sameTarget = matchKey.metric_key ? a.metric_key === matchKey.metric_key && a.title === matchKey.title : a.source === matchKey.source && a.title === matchKey.title;
     if (!sameTarget) return false;
     const prevMs = Date.parse(a.timestamp);
@@ -426,7 +590,7 @@ function classifyMangroveFromPixels(metrics, hints) {
   const { greenRatio, yellowBrownRatio, darkShadowRatio } = metrics;
   const canopyCoveragePct = Math.min(
     96,
-    Math.max(18, Math.round((greenRatio * 145 + yellowBrownRatio * 60) * 100))
+    Math.max(18, Math.round((greenRatio * 1.45 + yellowBrownRatio * 0.6) * 100))
   );
   const leafCount = Math.max(18, Math.round(canopyCoveragePct * 1.9));
   if (urlLower.includes("human_intrusion")) {
@@ -464,7 +628,44 @@ function classifyMangroveFromPixels(metrics, hints) {
       summary: "Visual indicator check predicts UNHEALTHY (broken branch / prop root damage) needing urgent ranger inspection."
     };
   }
+  if (urlLower.includes("leaf_loss")) {
+    return {
+      predicted_condition: "UNHEALTHY",
+      mangrove_status: "LEAF_LOSS",
+      discoloration_score: Number(Math.min(0.55, Math.max(0.22, yellowBrownRatio * 1.1)).toFixed(2)),
+      leaf_count: Math.min(leafCount, 64),
+      canopy_coverage_pct: Math.min(canopyCoveragePct, 44),
+      confidence: 0.87,
+      human_detected: false,
+      physical_damage_detected: false,
+      detection_category: "LEAF_LOSS",
+      visual_indicators: [
+        "Thinning foliage density and exposed upper mangrove branches",
+        "Canopy openness exceeds expected healthy Rhizophora baseline"
+      ],
+      summary: "Visual indicator check predicts UNHEALTHY \u2014 Leaf Loss / Canopy Thinning needing nutrient & tidal review."
+    };
+  }
   const stressRatio = yellowBrownRatio / Math.max(0.05, greenRatio + yellowBrownRatio);
+  const looksDamaged = darkShadowRatio > 0.38 || /\b(broken|damage|snapped|splintered|root|cut|rope|bark)\b/.test(noteLower);
+  if (looksDamaged && greenRatio < 0.2 && yellowBrownRatio < 0.28) {
+    return {
+      predicted_condition: "UNHEALTHY",
+      mangrove_status: "PHYSICAL_DAMAGE",
+      discoloration_score: Number(Math.min(0.65, 0.24 + yellowBrownRatio).toFixed(2)),
+      leaf_count: Math.min(leafCount, 76),
+      canopy_coverage_pct: Math.min(canopyCoveragePct, 48),
+      confidence: 0.87,
+      human_detected: false,
+      physical_damage_detected: true,
+      detection_category: /\b(root|trunk|stem)\b/.test(noteLower) ? "TRUNK_ROOT_DAMAGE" : "BRANCH_DAMAGE",
+      visual_indicators: [
+        `Low healthy green foliage coverage (${Math.round(greenRatio * 100)}% green pixels)`,
+        "Woody stem / dark root shadow exposure suggests structural damage"
+      ],
+      summary: "AI visual-indicator check predicts UNHEALTHY \u2014 Physical Branch / Root Stress (low green canopy & high woody exposure)."
+    };
+  }
   if (yellowBrownRatio >= 0.16 && (stressRatio >= 0.34 || greenRatio < 0.24)) {
     const disScore2 = Number(Math.min(0.92, Math.max(0.38, stressRatio * 0.95)).toFixed(2));
     return {
@@ -485,23 +686,21 @@ function classifyMangroveFromPixels(metrics, hints) {
     };
   }
   if (greenRatio < 0.14 && yellowBrownRatio < 0.16) {
-    const looksDamaged = darkShadowRatio > 0.38 || /\b(broken|damage|root|cut|bark)\b/.test(noteLower);
-    const status = looksDamaged ? "PHYSICAL_DAMAGE" : "LEAF_LOSS";
     return {
       predicted_condition: "UNHEALTHY",
-      mangrove_status: status,
+      mangrove_status: "LEAF_LOSS",
       discoloration_score: Number(Math.min(0.65, 0.26 + yellowBrownRatio).toFixed(2)),
       leaf_count: Math.min(leafCount, 72),
       canopy_coverage_pct: Math.min(canopyCoveragePct, 48),
       confidence: 0.84,
       human_detected: false,
-      physical_damage_detected: looksDamaged,
-      detection_category: looksDamaged ? "BRANCH_DAMAGE" : "LEAF_LOSS",
+      physical_damage_detected: false,
+      detection_category: "LEAF_LOSS",
       visual_indicators: [
         `Low healthy green foliage coverage (${Math.round(greenRatio * 100)}% green pixels)`,
-        looksDamaged ? "Woody stem / dark root exposure suggests structural damage" : "Sparse foliage density suggests leaf loss or canopy thinning"
+        "Sparse foliage density suggests leaf loss or canopy thinning"
       ],
-      summary: looksDamaged ? "AI visual-indicator check predicts UNHEALTHY \u2014 Physical Branch / Root Stress (low green canopy & high woody exposure)." : "AI visual-indicator check predicts UNHEALTHY \u2014 Leaf Loss / Canopy Thinning (sparse green leaf density)."
+      summary: "AI visual-indicator check predicts UNHEALTHY \u2014 Leaf Loss / Canopy Thinning (sparse green leaf density)."
     };
   }
   const disScore = Number(Math.min(0.24, Math.max(0.04, stressRatio * 0.45)).toFixed(2));
@@ -525,7 +724,7 @@ function classifyMangroveFromPixels(metrics, hints) {
 }
 
 // src/services/seedData.ts
-var STATION_ID = "RHIZO-STN-01";
+var STATION_ID = STATIONS[0].id;
 var VISION_IMAGE_PATHS = {
   HEALTHY: "/src/assets/images/mangrove_healthy_canopy_1796843616248.jpg",
   LEAF_DISCOLORATION: "/src/assets/images/mangrove_leaf_discoloration_1796843616295.jpg",
@@ -855,6 +1054,52 @@ function createSeedAuditLogs(anchorIso = "2026-12-09T11:00:00Z") {
   ];
 }
 
+// src/utils/waterAssessment.ts
+var HOUR_MS = 60 * 60 * 1e3;
+function latestWaterReading(readings, stationId, now = Date.now()) {
+  let latest;
+  let latestTime = -Infinity;
+  for (const reading of readings) {
+    const time = Date.parse(reading.timestamp);
+    if (reading.station_id === stationId && time > latestTime && time <= now) {
+      latest = reading;
+      latestTime = time;
+    }
+  }
+  return latest;
+}
+
+// src/utils/personScan.ts
+var PERSON_MODEL = "coco-ssd-lite-mobilenet-v2";
+var PERSON_MIN_CONFIDENCE = 0.45;
+function isPersonBox(box) {
+  return box.category === "HUMAN_PRESENCE";
+}
+function parsePersonScan(value) {
+  if (!value || typeof value !== "object") return void 0;
+  const input = value;
+  if (input.model !== PERSON_MODEL || !Array.isArray(input.detections)) return void 0;
+  const detections = input.detections.slice(0, 12).flatMap((box) => {
+    if (!box || typeof box.confidence !== "number" || box.confidence < PERSON_MIN_CONFIDENCE || box.confidence > 1 || !Number.isFinite(box.confidence) || !Array.isArray(box.bbox) || box.bbox.length !== 4 || !box.bbox.every(Number.isFinite)) return [];
+    const [x1, y1, x2, y2] = box.bbox;
+    if (x1 < 0 || y1 < 0 || x2 > 640 || y2 > 480 || x1 >= x2 || y1 >= y2) return [];
+    return [{ label: "Person", category: "HUMAN_PRESENCE", confidence: box.confidence, bbox: [x1, y1, x2, y2] }];
+  });
+  return { model: PERSON_MODEL, detections };
+}
+function applyPersonScan(capture, scan) {
+  if (!scan) return capture;
+  const other = capture.detections.filter((box) => !isPersonBox(box));
+  const previous = capture.person_scan_model ? [] : capture.detections.filter(isPersonBox);
+  const people = scan.detections.length ? scan.detections : previous;
+  return {
+    ...capture,
+    human_detected: people.length > 0 || !capture.person_scan_model && capture.human_detected,
+    person_scan_model: scan.model,
+    detections: [...other, ...people]
+  };
+}
+
 // src/server/aiBridge.ts
 function createInitialServerStore(anchorIso = (/* @__PURE__ */ new Date()).toISOString(), env = process.env) {
   const readings = createSeedSensorReadings(anchorIso);
@@ -862,6 +1107,7 @@ function createInitialServerStore(anchorIso = (/* @__PURE__ */ new Date()).toISO
   return {
     readings,
     captures: createSeedVisionCaptures(anchorIso),
+    deletedCaptureIds: /* @__PURE__ */ new Set(),
     alerts: createSeedAlerts(anchorIso),
     calibration: { ...DEFAULT_CALIBRATION },
     thresholds: {
@@ -1177,6 +1423,7 @@ function toSafeAccountSummary(record) {
     username: record.username,
     displayName: record.displayName,
     role: record.role,
+    stationId: record.contacts?.stationId,
     createdAt: record.createdAt
   };
 }
@@ -1221,6 +1468,8 @@ function registerUserAccount(store, rawBody, env, actorRole) {
       error: "An account with this email or username already exists. Log in instead."
     };
   }
+  const contacts = validateAccountContacts(b);
+  if (!contacts.ok) return { ...contacts, status: 400 };
   const hasExistingAdminAccount = store.auth.users.some((u) => u.role === "ADMIN");
   const hasStationAdminLock = hasExistingAdminAccount || Boolean(store.auth.adminPasscodeHash);
   if (role === "ADMIN" && actorRole !== "ADMIN" && hasStationAdminLock) {
@@ -1243,6 +1492,7 @@ function registerUserAccount(store, rawBody, env, actorRole) {
     displayName,
     role,
     passwordHash: hashPasscode(password),
+    contacts: contacts.contacts,
     createdAt: (/* @__PURE__ */ new Date()).toISOString()
   };
   store.auth.users = [record, ...store.auth.users];
@@ -1250,7 +1500,7 @@ function registerUserAccount(store, rawBody, env, actorRole) {
     store,
     actorRole ?? role,
     "AUTH_REGISTER",
-    STATION_ID,
+    contacts.contacts.stationId,
     `Created ${role === "PERSONNEL" ? "Ranger" : "Admin"} account for ${displayName} (${username}).`,
     displayName,
     username
@@ -1291,7 +1541,7 @@ function authenticateAccountLogin(store, rawBody) {
     user.displayName,
     user.username
   );
-  return { ok: true, status: 200, session };
+  return { ok: true, status: 200, session: { ...session, stationId: user.contacts?.stationId } };
 }
 function recordLogoutAudit(store, authHeader) {
   const verified = verifySessionToken(authHeader, store.auth.sessionSecret);
@@ -1341,12 +1591,43 @@ function updateAccountRoleByAdmin(store, accountId, rawBody) {
   );
   return { ok: true, status: 200, account: toSafeAccountSummary(target) };
 }
+var DEFAULT_OPENAI_MODEL = "gpt-6.1-terra";
+async function requestOpenAiJson(env, model, systemPrompt, prompt, imageDataUrl) {
+  const baseUrl = validateExternalBaseUrl(env.OPENAI_BASE_URL, "https://api.openai.com/v1");
+  const content = imageDataUrl ? [
+    { type: "text", text: prompt },
+    { type: "image_url", image_url: { url: imageDataUrl } }
+  ] : prompt;
+  const res = await fetch(`${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${env.OPENAI_API_KEY?.trim()}`
+    },
+    signal: AbortSignal.timeout(3e4),
+    body: JSON.stringify({
+      model,
+      store: false,
+      max_completion_tokens: 2400,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content }
+      ]
+    })
+  });
+  if (!res.ok) return { status: res.status, text: null };
+  const json = await res.json();
+  return { status: res.status, text: json.choices?.[0]?.message?.content ?? "" };
+}
 function getAiCapabilities(env) {
+  const localOnly = env.RHIZOGUARD_AI_MODE?.trim().toLowerCase() === "local";
   const geminiKey = (env.GEMINI_API_KEY ?? "").trim();
   const openaiKey = (env.OPENAI_API_KEY ?? "").trim();
   const anthropicKey = (env.ANTHROPIC_API_KEY ?? "").trim();
   const geminiModel = "gemini-4-hydrogen";
-  const gptAstraModel = (env.GPT_ASTRA_MODEL ?? "").trim() || "gpt-astra";
+  const configuredOpenAiModel = env.OPENAI_MODEL?.trim() || env.GPT_ASTRA_MODEL?.trim();
+  const openAiModel = configuredOpenAiModel && configuredOpenAiModel !== "gpt-astra" ? configuredOpenAiModel : DEFAULT_OPENAI_MODEL;
   const claudeOpusModel = (env.CLAUDE_OPUS_MODEL ?? "").trim() || "claude-opus-5-5";
   const providers = [
     {
@@ -1354,15 +1635,15 @@ function getAiCapabilities(env) {
       label: "Gemini 4 Hydrogen",
       vendor: "Google",
       model: geminiModel,
-      configured: geminiKey.length > 0 && !geminiKey.startsWith("MY_"),
+      configured: !localOnly && geminiKey.length > 0 && !geminiKey.startsWith("MY_"),
       endpointPath: "/api/ai/analyze"
     },
     {
       id: "gpt-astra",
-      label: "GPT Astra",
+      label: "OpenAI",
       vendor: "OpenAI",
-      model: gptAstraModel,
-      configured: openaiKey.length > 0 && !openaiKey.startsWith("MY_"),
+      model: openAiModel,
+      configured: !localOnly && openaiKey.length > 0 && !openaiKey.startsWith("MY_"),
       endpointPath: "/api/ai/analyze"
     },
     {
@@ -1370,12 +1651,13 @@ function getAiCapabilities(env) {
       label: "Claude Opus 5.5",
       vendor: "Anthropic",
       model: claudeOpusModel,
-      configured: anthropicKey.length > 0 && !anthropicKey.startsWith("MY_"),
+      configured: !localOnly && anthropicKey.length > 0 && !anthropicKey.startsWith("MY_"),
       endpointPath: "/api/ai/analyze"
     }
   ];
   return {
     providers,
+    localOnly,
     agentEndpoints: {
       openapi: "/api/openapi.json",
       tools: "/api/ai/tools",
@@ -1389,11 +1671,12 @@ function getAiCapabilities(env) {
   };
 }
 function resolveEffectiveProvider(requested, capabilities) {
+  if (capabilities.localOnly || requested === "local") return "local";
   if (requested === "gemini-4-hydrogen" || requested === "gpt-astra" || requested === "claude-opus-5.5") {
     return requested;
   }
   const configured = capabilities.providers.find((p) => p.configured);
-  return configured ? configured.id : "gpt-astra";
+  return configured ? configured.id : "local";
 }
 function validateAnalyzeInput(rawBody) {
   if (!rawBody || typeof rawBody !== "object") {
@@ -1401,7 +1684,7 @@ function validateAnalyzeInput(rawBody) {
   }
   const body = rawBody;
   const providerRaw = typeof body.provider === "string" ? body.provider.trim() : "auto";
-  const provider = providerRaw === "gemini-4-hydrogen" || providerRaw === "gpt-astra" || providerRaw === "claude-opus-5.5" || providerRaw === "auto" ? providerRaw : "auto";
+  const provider = providerRaw === "gemini-4-hydrogen" || providerRaw === "gpt-astra" || providerRaw === "claude-opus-5.5" || providerRaw === "local" || providerRaw === "auto" ? providerRaw : "auto";
   let modelOverride;
   if (typeof body.model === "string" && body.model.trim().length > 0) {
     const cleanModel = body.model.trim();
@@ -1550,10 +1833,10 @@ function buildDeterministicSynthesis(store, input, provider, model, integrationS
   const latest = store.readings[store.readings.length - 1];
   const targetCapture = input.captureId ? store.captures.find((c) => c.id === input.captureId) : store.captures[0];
   const targetAlert = input.alertId ? store.alerts.find((a) => a.id === input.alertId) : store.alerts.find((a) => !a.acknowledged);
-  const phVal = (targetCapture?.sensor_snapshot.ph ?? latest?.calibrated.ph ?? 7.4).toFixed(2);
-  const salVal = (targetCapture?.sensor_snapshot.salinity_ppt ?? latest?.calibrated.salinity_ppt ?? 23).toFixed(1);
-  const tempVal = (targetCapture?.sensor_snapshot.water_temp_c ?? latest?.calibrated.water_temp_c ?? 28).toFixed(1);
-  const tideVal = (targetCapture?.sensor_snapshot.water_level_cm ?? latest?.calibrated.water_level_cm ?? 70).toFixed(1);
+  const phVal = (targetCapture?.sensor_snapshot?.ph ?? latest?.calibrated.ph ?? 7.4).toFixed(2);
+  const salVal = (targetCapture?.sensor_snapshot?.salinity_ppt ?? latest?.calibrated.salinity_ppt ?? 23).toFixed(1);
+  const tempVal = (targetCapture?.sensor_snapshot?.water_temp_c ?? latest?.calibrated.water_temp_c ?? 28).toFixed(1);
+  const tideVal = (targetCapture?.sensor_snapshot?.water_level_cm ?? latest?.calibrated.water_level_cm ?? 70).toFixed(1);
   const isCritical = Boolean(
     targetCapture?.physical_damage_detected || targetAlert?.severity === "critical"
   );
@@ -1594,6 +1877,9 @@ function buildDeterministicSynthesis(store, input, provider, model, integrationS
 async function dispatchProviderInference(store, input, env) {
   const capabilities = getAiCapabilities(env);
   const provider = resolveEffectiveProvider(input.provider, capabilities);
+  if (provider === "local") {
+    return buildDeterministicSynthesis(store, input, "local", "rhizoguard-telemetry", "local");
+  }
   const providerMeta = capabilities.providers.find((p) => p.id === provider);
   const model = input.modelOverride || providerMeta.model;
   if (!providerMeta.configured) {
@@ -1640,47 +1926,41 @@ async function dispatchProviderInference(store, input, env) {
       };
     }
     if (provider === "gpt-astra") {
-      const baseUrl2 = validateExternalBaseUrl(env.OPENAI_BASE_URL, "https://api.openai.com/v1");
-      const res2 = await fetch(`${baseUrl2}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${env.OPENAI_API_KEY}`
-        },
-        body: JSON.stringify({
-          model,
-          temperature: 0.2,
-          response_format: { type: "json_object" },
-          messages: [
-            {
-              role: "system",
-              content: "You are an estuarine mangrove conservation specialist. Return only valid JSON."
-            },
-            { role: "user", content: prompt }
-          ]
-        })
-      });
+      const { status, text } = await requestOpenAiJson(
+        env,
+        model,
+        "You are an estuarine mangrove conservation specialist. Return only valid JSON.",
+        prompt
+      );
       const latencyMs2 = Math.max(1, Date.now() - startedAt);
-      if (!res2.ok) {
+      if (text === null) {
         return buildDeterministicSynthesis(
           store,
           input,
           provider,
           model,
           "upstream_error",
-          `OpenAI endpoint returned HTTP ${res2.status}; showing deterministic telemetry synthesis.`
+          `OpenAI returned HTTP ${status}. Showing the built-in telemetry summary.`
         );
       }
-      const json2 = await res2.json();
-      const rawText2 = json2.choices?.[0]?.message?.content ?? "";
-      const parsed2 = parseStructuredAiJson(rawText2);
+      const parsed2 = parseStructuredAiJson(text);
+      if (!parsed2?.summary) {
+        return buildDeterministicSynthesis(
+          store,
+          input,
+          provider,
+          model,
+          "upstream_error",
+          "OpenAI returned no readable summary. Showing the built-in telemetry summary."
+        );
+      }
       const fallback2 = buildDeterministicSynthesis(store, input, provider, model, "connected");
       return {
         ...fallback2,
         mode: "live_ai",
         latency_ms: latencyMs2,
         integration_status: "connected",
-        summary: parsed2?.summary || rawText2.slice(0, 280) || fallback2.summary,
+        summary: parsed2.summary,
         visual_indicator_summary: parsed2?.visual_indicator_summary || fallback2.visual_indicator_summary,
         hydrology_correlation: parsed2?.hydrology_correlation || fallback2.hydrology_correlation,
         urgency_level: parsed2?.urgency_level || fallback2.urgency_level,
@@ -1868,7 +2148,7 @@ function buildOpenApiSpec(serverOrigin) {
                   properties: {
                     provider: {
                       type: "string",
-                      enum: ["auto", "gemini-4-hydrogen", "gpt-astra", "claude-opus-5.5"]
+                      enum: ["local", "auto", "gemini-4-hydrogen", "gpt-astra", "claude-opus-5.5"]
                     },
                     captureId: { type: "string" },
                     alertId: { type: "string" },
@@ -1942,7 +2222,7 @@ function ingestServerPacket(store, rawPayload) {
   for (const v of violations) {
     if (shouldDebounceAlert(
       [...newAlerts, ...store.alerts],
-      { metric_key: v.metric_key, source: "ESP32_HYDROLOGY", title: v.title },
+      { station_id: payload.station_id, metric_key: v.metric_key, source: "ESP32_HYDROLOGY", title: v.title },
       payload.timestamp,
       10
     )) {
@@ -1987,7 +2267,7 @@ function ingestServerPacket(store, rawPayload) {
     const threatEval = evaluateVisionThreat(v);
     if (threatEval.shouldAlert && !shouldDebounceAlert(
       [...newAlerts, ...store.alerts],
-      { source: "RPI5_VISION", title: threatEval.title },
+      { station_id: payload.station_id, source: "RPI5_VISION", title: threatEval.title },
       payload.timestamp,
       10
     )) {
@@ -2069,7 +2349,7 @@ function ingestBatchReadings(store, rawBody) {
       store.seenReadingIds.add(id);
       if (!shouldDebounceAlert(
         [...newAlerts, ...store.alerts],
-        { source: "ESP32_HYDROLOGY", title: "Sensor Probe Fault Detected" },
+        { station_id: stationId, source: "ESP32_HYDROLOGY", title: "Sensor Probe Fault Detected" },
         timestamp,
         10
       )) {
@@ -2109,7 +2389,7 @@ function ingestBatchReadings(store, rawBody) {
     for (const v of evaluateSensorThresholds(calibrated, store.thresholds)) {
       if (shouldDebounceAlert(
         [...newAlerts, ...store.alerts],
-        { metric_key: v.metric_key, source: "ESP32_HYDROLOGY", title: v.title },
+        { station_id: stationId, metric_key: v.metric_key, source: "ESP32_HYDROLOGY", title: v.title },
         timestamp,
         10
       )) {
@@ -2157,10 +2437,11 @@ function registerCaptureStub(store, rawBody) {
   }
   const b = rawBody;
   const status = typeof b.mangrove_status === "string" ? b.mangrove_status : "HEALTHY";
-  const latestReading = store.readings[store.readings.length - 1];
+  const stationId = typeof b.station_id === "string" && b.station_id.trim() ? b.station_id.trim() : STATION_ID;
+  const latestReading = latestWaterReading(store.readings, stationId);
   const capture = {
     id: typeof b.id === "string" && b.id.trim() ? b.id.trim() : `gw-cap-${Date.now()}`,
-    station_id: typeof b.station_id === "string" && b.station_id ? b.station_id : STATION_ID,
+    station_id: stationId,
     timestamp: typeof b.timestamp === "string" && !Number.isNaN(Date.parse(b.timestamp)) ? b.timestamp : (/* @__PURE__ */ new Date()).toISOString(),
     event_type: typeof b.event_type === "string" ? b.event_type : "SCHEDULED_HEALTH_CHECK",
     mangrove_status: status,
@@ -2171,14 +2452,11 @@ function registerCaptureStub(store, rawBody) {
     detections: Array.isArray(b.detections) ? b.detections : [],
     image_url: typeof b.image_url === "string" && b.image_url.trim() ? b.image_url : VISION_IMAGE_PATHS.HEALTHY,
     verification_status: "Unverified",
-    sensor_snapshot: latestReading?.calibrated ?? {
-      ph: 7.4,
-      ec_ms_cm: 38.4,
-      salinity_ppt: 24.5,
-      water_temp_c: 28,
-      water_level_cm: 70
-    }
+    sensor_snapshot: latestReading?.calibrated
   };
+  if (store.deletedCaptureIds.has(capture.id)) {
+    return { ok: false, error: "This capture was already removed." };
+  }
   store.captures = [capture, ...store.captures.filter((c) => c.id !== capture.id).slice(0, 59)];
   store.lastSyncedAt = (/* @__PURE__ */ new Date()).toISOString();
   return { ok: true, capture };
@@ -2226,7 +2504,7 @@ function recordDetections(store, rawBody) {
   let createdAlert;
   if (evalRes.shouldAlert && !shouldDebounceAlert(
     store.alerts,
-    { source: "RPI5_VISION", title: evalRes.title },
+    { station_id: target.station_id, source: "RPI5_VISION", title: evalRes.title },
     target.timestamp,
     10
   )) {
@@ -2707,7 +2985,9 @@ function buildRehabilitationCareTips(status, notes, ph, salinity, tempC, tideCm)
       "Compare new leaf flush in 5\u20137 days while checking nearby brackish water inflow remains clear."
     );
   }
-  if (salinity > 35 || salinity < 12) {
+  if (ph === void 0 || salinity === void 0 || tempC === void 0 || tideCm === void 0) {
+    tips.push("Collect station water readings to check for environmental stress.");
+  } else if (salinity > 35 || salinity < 12) {
     tips.push(
       `Salinity is currently ${salinity.toFixed(1)} ppt (outside ideal 15\u201335 ppt brackish zone): check tidal creek culverts to restore balanced saltwater/freshwater exchange.`
     );
@@ -2863,16 +3143,16 @@ function normalizeVisionPredictionJson(rawText, modelVersion, provider, latencyM
   const recommendedActions = Array.isArray(parsed.recommended_actions) ? parsed.recommended_actions.filter((x) => typeof x === "string" && x.trim().length > 0).slice(0, 5) : predictedCondition === "UNHEALTHY" ? buildRehabilitationCareTips(
     mangroveStatus,
     "",
-    snapshot.ph,
-    snapshot.salinity_ppt,
-    snapshot.water_temp_c,
-    snapshot.water_level_cm
+    snapshot?.ph,
+    snapshot?.salinity_ppt,
+    snapshot?.water_temp_c,
+    snapshot?.water_level_cm
   ) : [
     "Continue scheduled photo and ESP32 water telemetry monitoring for this Rhizophora plot.",
     "Keep prop roots clear of floating plastics and tidal debris during routine patrols."
   ];
   const urgencyLevel = parsed.urgency_level === "urgent" || parsed.urgency_level === "attention" || parsed.urgency_level === "normal" ? parsed.urgency_level : physicalDamageDetected ? "urgent" : predictedCondition === "UNHEALTHY" ? "attention" : "normal";
-  const hydrologyCorrelation = typeof parsed.hydrology_correlation === "string" && parsed.hydrology_correlation.trim() ? parsed.hydrology_correlation.trim() : `Water reading at inspection: pH ${snapshot.ph.toFixed(2)} (safe ${thresholds.ph.min}\u2013${thresholds.ph.max}), salinity ${snapshot.salinity_ppt.toFixed(1)} ppt (${thresholds.salinity_ppt.min}\u2013${thresholds.salinity_ppt.max} ppt), ${snapshot.water_temp_c.toFixed(1)} \xB0C, tide ${snapshot.water_level_cm.toFixed(1)} cm.`;
+  const hydrologyCorrelation = typeof parsed.hydrology_correlation === "string" && parsed.hydrology_correlation.trim() ? parsed.hydrology_correlation.trim() : !snapshot ? "No water snapshot was available for this station." : `Water reading at inspection: pH ${snapshot.ph.toFixed(2)} (safe ${thresholds.ph.min}\u2013${thresholds.ph.max}), salinity ${snapshot.salinity_ppt.toFixed(1)} ppt (${thresholds.salinity_ppt.min}\u2013${thresholds.salinity_ppt.max} ppt), ${snapshot.water_temp_c.toFixed(1)} \xB0C, tide ${snapshot.water_level_cm.toFixed(1)} cm.`;
   const assessment = {
     capture_id: captureId,
     model_version: modelVersion,
@@ -2914,7 +3194,7 @@ function normalizeVisionPredictionJson(rawText, modelVersion, provider, latencyM
     aiAnalysis
   };
 }
-async function predictMangrovePhotoWithAi(store, rawBody, env, captureIdHint = `pred-${Date.now()}`) {
+async function predictMangrovePhotoWithAi(store, rawBody, env, captureIdHint = `pred-${Date.now()}`, stationId = STATION_ID) {
   if (!rawBody || typeof rawBody !== "object") {
     return { ok: false, status: 400, error: "Photo prediction payload must be JSON." };
   }
@@ -2924,19 +3204,13 @@ async function predictMangrovePhotoWithAi(store, rawBody, env, captureIdHint = `
     return { ok: false, status: 400, error: imgCheck.error };
   }
   const notes = typeof b.notes === "string" ? b.notes.trim().slice(0, 400) : "";
-  const requestedProvider = b.provider === "gemini-4-hydrogen" || b.provider === "gpt-astra" || b.provider === "claude-opus-5.5" ? b.provider : "auto";
-  const latestReading = store.readings[store.readings.length - 1];
-  const snapshot = latestReading ? { ...latestReading.calibrated } : {
-    ph: 7.4,
-    ec_ms_cm: 36.2,
-    salinity_ppt: 22.8,
-    water_temp_c: 28,
-    water_level_cm: 68
-  };
+  const requestedProvider = b.provider === "local" || b.provider === "gemini-4-hydrogen" || b.provider === "gpt-astra" || b.provider === "claude-opus-5.5" ? b.provider : "auto";
+  const latestReading = latestWaterReading(store.readings, stationId);
+  const snapshot = latestReading ? { ...latestReading.calibrated } : void 0;
   const capabilities = getAiCapabilities(env);
   const provider = resolveEffectiveProvider(requestedProvider, capabilities);
   const providerMeta = capabilities.providers.find((p) => p.id === provider);
-  const imageBinary = resolveImageBase64ForVision(imgCheck.imageUrl);
+  const imageBinary = providerMeta?.configured ? resolveImageBase64ForVision(imgCheck.imageUrl) : null;
   const pixelMetrics = normalizePixelMetrics(b.pixelMetrics);
   const visionPrompt = [
     "You are an estuarine mangrove computer-vision conservation assistant assessing a Rhizophora apiculata photo from Tawsan Mangrove Forest Ecopark.",
@@ -2965,7 +3239,8 @@ async function predictMangrovePhotoWithAi(store, rawBody, env, captureIdHint = `
     notes ? `Ranger field observation note: "${notes}"` : "",
     `Live ESP32 water telemetry snapshot: ${JSON.stringify(snapshot)} | Thresholds: ${JSON.stringify(store.thresholds)}`
   ].filter(Boolean).join("\n");
-  if (providerMeta.configured && imageBinary) {
+  let transientCapacityNote = null;
+  if (provider !== "local" && providerMeta?.configured && imageBinary) {
     const startedAt = Date.now();
     try {
       let rawModelText = "";
@@ -3021,41 +3296,26 @@ async function predictMangrovePhotoWithAi(store, rawBody, env, captureIdHint = `
         });
         rawModelText = response.text ?? "";
       } else if (provider === "gpt-astra") {
-        const baseUrl = validateExternalBaseUrl(env.OPENAI_BASE_URL, "https://api.openai.com/v1");
-        const res = await fetch(`${baseUrl}/chat/completions`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${env.OPENAI_API_KEY}`
-          },
-          body: JSON.stringify({
-            model: providerMeta.model,
-            temperature: 0.15,
-            response_format: { type: "json_object" },
-            messages: [
-              {
-                role: "system",
-                content: "You classify Rhizophora apiculata mangrove photos for visible health indicators. Return strictly valid JSON."
-              },
-              {
-                role: "user",
-                content: [
-                  { type: "text", text: visionPrompt },
-                  { type: "image_url", image_url: { url: imageBinary.dataUrl } }
-                ]
-              }
-            ]
-          })
-        });
-        if (!res.ok) {
-          return {
-            ok: false,
-            status: 502,
-            error: `GPT Astra vision API returned HTTP ${res.status}. Check your OPENAI_API_KEY configuration.`
-          };
+        const { status, text } = await requestOpenAiJson(
+          env,
+          providerMeta.model,
+          "You classify Rhizophora apiculata mangrove photos for visible health indicators. Return strictly valid JSON.",
+          visionPrompt,
+          imageBinary.dataUrl
+        );
+        if (text === null) {
+          if (requestedProvider === "auto" && (status === 429 || status === 503)) {
+            transientCapacityNote = `OpenAI returned HTTP ${status}. Classified using the local photo analyzer.`;
+          } else {
+            return {
+              ok: false,
+              status: 502,
+              error: `OpenAI photo analysis returned HTTP ${status}. Check the API project key, model access, and usage limits.`
+            };
+          }
+        } else {
+          rawModelText = text;
         }
-        const json = await res.json();
-        rawModelText = json.choices?.[0]?.message?.content ?? "";
       } else {
         const baseUrl = validateExternalBaseUrl(
           env.ANTHROPIC_BASE_URL,
@@ -3092,56 +3352,79 @@ async function predictMangrovePhotoWithAi(store, rawBody, env, captureIdHint = `
           })
         });
         if (!res.ok) {
+          if (requestedProvider === "auto" && (res.status === 429 || res.status === 503)) {
+            transientCapacityNote = `${providerMeta.label} temporarily busy (HTTP ${res.status}) \u2014 classified via on-device RGB edge indicator analyzer.`;
+          } else {
+            return {
+              ok: false,
+              status: 502,
+              error: `Claude Opus 5.5 vision API returned HTTP ${res.status}. Check your ANTHROPIC_API_KEY configuration.`
+            };
+          }
+        } else {
+          const json = await res.json();
+          rawModelText = json.content?.find((c) => c.type === "text" && typeof c.text === "string")?.text ?? "";
+        }
+      }
+      if (!transientCapacityNote) {
+        const latencyMs = Math.max(1, Date.now() - startedAt);
+        const normalized = normalizeVisionPredictionJson(
+          rawModelText,
+          providerMeta.model,
+          provider,
+          latencyMs,
+          snapshot,
+          store.thresholds,
+          captureIdHint
+        );
+        if (!normalized) {
           return {
             ok: false,
             status: 502,
-            error: `Claude Opus 5.5 vision API returned HTTP ${res.status}. Check your ANTHROPIC_API_KEY configuration.`
+            error: `${providerMeta.label} returned an unreadable response format. Please retry photo analysis.`
           };
         }
-        const json = await res.json();
-        rawModelText = json.content?.find((c) => c.type === "text" && typeof c.text === "string")?.text ?? "";
+        return {
+          ok: true,
+          status: 200,
+          imageUrl: imgCheck.imageUrl,
+          predictedCondition: normalized.predictedCondition,
+          mangroveStatus: normalized.mangroveStatus,
+          confidence: normalized.confidence,
+          modelVersion: providerMeta.model,
+          discolorationScore: normalized.discolorationScore,
+          leafCount: normalized.leafCount,
+          canopyCoveragePct: normalized.canopyCoveragePct,
+          humanDetected: normalized.humanDetected,
+          physicalDamageDetected: normalized.physicalDamageDetected,
+          detections: normalized.detections,
+          assessment: normalized.assessment,
+          aiAnalysis: normalized.aiAnalysis
+        };
       }
-      const latencyMs = Math.max(1, Date.now() - startedAt);
-      const normalized = normalizeVisionPredictionJson(
-        rawModelText,
-        providerMeta.model,
-        provider,
-        latencyMs,
-        snapshot,
-        store.thresholds,
-        captureIdHint
-      );
-      if (!normalized) {
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : "Unable to reach AI vision service.";
+      let cleanMsg = rawMsg;
+      if (rawMsg.trim().startsWith("{")) {
+        try {
+          const parsed = JSON.parse(rawMsg);
+          if (parsed?.error?.message) {
+            cleanMsg = parsed.error.code ? `HTTP ${parsed.error.code}: ${parsed.error.message}` : parsed.error.message;
+          }
+        } catch {
+          cleanMsg = rawMsg;
+        }
+      }
+      const isTransientCapacity = /\b(503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand)\b/i.test(rawMsg);
+      if (requestedProvider === "auto" && isTransientCapacity) {
+        transientCapacityNote = `${providerMeta.label} temporarily busy (${cleanMsg.slice(0, 120)}) \u2014 classified via on-device RGB edge indicator analyzer.`;
+      } else {
         return {
           ok: false,
           status: 502,
-          error: `${providerMeta.label} returned an unreadable response format. Please retry photo analysis.`
+          error: `${providerMeta.label} error: ${cleanMsg}`
         };
       }
-      return {
-        ok: true,
-        status: 200,
-        imageUrl: imgCheck.imageUrl,
-        predictedCondition: normalized.predictedCondition,
-        mangroveStatus: normalized.mangroveStatus,
-        confidence: normalized.confidence,
-        modelVersion: providerMeta.model,
-        discolorationScore: normalized.discolorationScore,
-        leafCount: normalized.leafCount,
-        canopyCoveragePct: normalized.canopyCoveragePct,
-        humanDetected: normalized.humanDetected,
-        physicalDamageDetected: normalized.physicalDamageDetected,
-        detections: normalized.detections,
-        assessment: normalized.assessment,
-        aiAnalysis: normalized.aiAnalysis
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Unable to reach AI vision service.";
-      return {
-        ok: false,
-        status: 502,
-        error: `${providerMeta.label} error: ${msg}`
-      };
     }
   }
   const edge = classifyMangroveFromPixels(pixelMetrics, {
@@ -3149,7 +3432,6 @@ async function predictMangrovePhotoWithAi(store, rawBody, env, captureIdHint = `
     notes
   });
   const modelVersion = "rhizoguard-edge-rgb-v1";
-  const envKeyName = provider === "gemini-4-hydrogen" ? "GEMINI_API_KEY" : provider === "gpt-astra" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY";
   const detections = [
     {
       label: edge.detection_category.toLowerCase(),
@@ -3182,10 +3464,10 @@ async function predictMangrovePhotoWithAi(store, rawBody, env, captureIdHint = `
   const recommendedActions = edge.predicted_condition === "UNHEALTHY" ? buildRehabilitationCareTips(
     edge.mangrove_status,
     notes,
-    snapshot.ph,
-    snapshot.salinity_ppt,
-    snapshot.water_temp_c,
-    snapshot.water_level_cm
+    snapshot?.ph,
+    snapshot?.salinity_ppt,
+    snapshot?.water_temp_c,
+    snapshot?.water_level_cm
   ) : [
     "Maintain routine monitoring and keep prop roots free of entangled debris.",
     "Continue periodic water quality checks (pH and salinity) along this plot."
@@ -3196,11 +3478,11 @@ async function predictMangrovePhotoWithAi(store, rawBody, env, captureIdHint = `
     provider,
     model: modelVersion,
     latency_ms: 18,
-    integration_status: "server_key_required",
-    status_note: `Edge visual-indicator classifier (${modelVersion}) ran automatically. Add ${envKeyName} in Secrets for cloud multimodal ${providerMeta.label} vision inference.`,
+    integration_status: transientCapacityNote ? "upstream_error" : provider === "local" ? "local" : "server_key_required",
+    status_note: transientCapacityNote ?? "Photo indicators were estimated by the built-in color and canopy classifier.",
     summary: edge.summary,
     visual_indicator_summary: edge.visual_indicators.join(" \xB7 "),
-    hydrology_correlation: `Live water telemetry: pH ${snapshot.ph.toFixed(2)}, salinity ${snapshot.salinity_ppt.toFixed(1)} ppt, temp ${snapshot.water_temp_c.toFixed(1)} \xB0C, tide ${snapshot.water_level_cm.toFixed(1)} cm.`,
+    hydrology_correlation: !snapshot ? "No water snapshot was available for this station." : `Live water telemetry: pH ${snapshot.ph.toFixed(2)}, salinity ${snapshot.salinity_ppt.toFixed(1)} ppt, temp ${snapshot.water_temp_c.toFixed(1)} \xB0C, tide ${snapshot.water_level_cm.toFixed(1)} cm.`,
     urgency_level: edge.physical_damage_detected ? "urgent" : edge.predicted_condition === "UNHEALTHY" ? "attention" : "normal",
     recommended_actions: recommendedActions,
     lgu_dispatch_note: `[RhizoGuard ${STATION_ID}] ${edge.predicted_condition}: ${formatHealthStatusLabel(edge.mangrove_status)} (${Math.round(edge.confidence * 100)}%)`,
@@ -3224,7 +3506,7 @@ async function predictMangrovePhotoWithAi(store, rawBody, env, captureIdHint = `
     aiAnalysis
   };
 }
-async function registerUploadedPlantCapture(store, rawBody, actorRole, actorName, env) {
+async function registerUploadedPlantCapture(store, rawBody, actorRole, actorName, env, stationId = STATION_ID) {
   if (!rawBody || typeof rawBody !== "object") {
     return { ok: false, status: 400, error: "Upload payload must be JSON." };
   }
@@ -3234,15 +3516,9 @@ async function registerUploadedPlantCapture(store, rawBody, actorRole, actorName
     return { ok: false, status: 400, error: imgCheck.error };
   }
   const notes = typeof b.notes === "string" ? b.notes.trim().slice(0, 400) : "";
-  const provider = b.provider === "gemini-4-hydrogen" || b.provider === "claude-opus-5.5" || b.provider === "gpt-astra" ? b.provider : "auto";
-  const latestReading = store.readings[store.readings.length - 1];
-  const snapshot = latestReading ? { ...latestReading.calibrated } : {
-    ph: 7.4,
-    ec_ms_cm: 36.2,
-    salinity_ppt: 22.8,
-    water_temp_c: 28,
-    water_level_cm: 68
-  };
+  const provider = b.provider === "local" || b.provider === "gemini-4-hydrogen" || b.provider === "claude-opus-5.5" || b.provider === "gpt-astra" ? b.provider : "auto";
+  const latestReading = latestWaterReading(store.readings, stationId);
+  const snapshot = latestReading ? { ...latestReading.calibrated } : void 0;
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const captureId = `upl-${Date.now()}-${Math.floor(Math.random() * 1e3)}`;
   const hasExplicitOverride = b.plantCondition === "HEALTHY" || b.plantCondition === "UNHEALTHY";
@@ -3259,7 +3535,7 @@ async function registerUploadedPlantCapture(store, rawBody, actorRole, actorName
   let aiAssessment;
   let aiAnalysis;
   if (!hasExplicitOverride) {
-    const prediction = await predictMangrovePhotoWithAi(store, b, env, captureId);
+    const prediction = await predictMangrovePhotoWithAi(store, b, env, captureId, stationId);
     if (!prediction.ok || !prediction.predictedCondition || !prediction.mangroveStatus) {
       return {
         ok: false,
@@ -3319,10 +3595,10 @@ async function registerUploadedPlantCapture(store, rawBody, actorRole, actorName
           recommended_actions: buildRehabilitationCareTips(
             mangroveStatus,
             notes,
-            snapshot.ph,
-            snapshot.salinity_ppt,
-            snapshot.water_temp_c,
-            snapshot.water_level_cm
+            snapshot?.ph,
+            snapshot?.salinity_ppt,
+            snapshot?.water_temp_c,
+            snapshot?.water_level_cm
           )
         };
       }
@@ -3349,9 +3625,9 @@ async function registerUploadedPlantCapture(store, rawBody, actorRole, actorName
       }
     };
   }
-  const capture = {
+  const capture = applyPersonScan({
     id: captureId,
-    station_id: STATION_ID,
+    station_id: stationId,
     timestamp: nowIso,
     event_type: hasExplicitOverride ? predictedCondition === "HEALTHY" ? "FIELD_UPLOAD_HEALTHY" : `FIELD_UPLOAD_${mangroveStatus}` : `AI_AUTO_UPLOAD_${mangroveStatus}`,
     mangrove_status: mangroveStatus,
@@ -3371,26 +3647,23 @@ async function registerUploadedPlantCapture(store, rawBody, actorRole, actorName
     uploaded_by_name: actorName,
     plant_condition: predictedCondition,
     upload_notes: notes || void 0,
-    ai_care_tips: predictedCondition === "UNHEALTHY" ? aiAnalysis : void 0,
+    ai_care_tips: aiAnalysis,
     ai_assessment: aiAssessment
-  };
+  }, parsePersonScan(b.personScan));
   store.captures = [capture, ...store.captures.slice(0, 59)];
   let newAlert;
-  const threatEval = evaluateVisionThreat({
-    mangrove_status: capture.mangrove_status,
-    confidence: capture.confidence,
-    human_detected: capture.human_detected,
-    physical_damage_detected: capture.physical_damage_detected
-  });
+  const plantAlert = evaluateVisionThreat({ ...capture, human_detected: false });
+  const personConfidence = Math.max(0, ...capture.detections.filter(isPersonBox).map((box) => box.confidence));
+  const threatEval = plantAlert.shouldAlert ? plantAlert : evaluateVisionThreat({ ...capture, confidence: personConfidence || capture.confidence });
   if (threatEval.shouldAlert && !shouldDebounceAlert(
     store.alerts,
-    { source: "RPI5_VISION", title: threatEval.title },
+    { station_id: capture.station_id, source: "RPI5_VISION", title: threatEval.title },
     capture.timestamp,
     10
   )) {
     newAlert = {
       id: `vis-upl-${Date.now()}`,
-      station_id: STATION_ID,
+      station_id: stationId,
       timestamp: capture.timestamp,
       source: "RPI5_VISION",
       severity: threatEval.severity,
@@ -3430,12 +3703,73 @@ async function updateUploadedPlantCapture(store, captureId, rawBody, actorRole, 
     return { ok: false, status: 404, error: `Photo record ${captureId} not found.` };
   }
   const b = rawBody;
+  const notes = typeof b.notes === "string" ? b.notes.trim().slice(0, 400) : target.upload_notes ?? target.verification_notes ?? "";
+  let aiAnalysis;
+  function finish(capture) {
+    appendAuditLog(
+      store,
+      actorRole,
+      "EDIT_PLANT_PHOTO",
+      capture.id,
+      `${actorRole === "ADMIN" ? "Admin" : "Ranger"} (${actorName}) updated photo ${capture.id} (${capture.plant_condition ?? "Recorded"}, ${formatHealthStatusLabel(capture.mangrove_status)}).`,
+      actorName
+    );
+    store.lastSyncedAt = (/* @__PURE__ */ new Date()).toISOString();
+    return { ok: true, status: 200, capture, aiAnalysis };
+  }
   if (b.imageDataUrl !== void 0 || b.image_url !== void 0) {
-    const imgCheck = sanitizeUploadedImageSource(b.imageDataUrl ?? b.image_url);
-    if (!imgCheck.valid || !imgCheck.imageUrl) {
-      return { ok: false, status: 400, error: imgCheck.error };
+    const previousImage = target.image_url;
+    const prediction = await predictMangrovePhotoWithAi(store, { ...b, notes }, env, target.id, getStationId(target.station_id));
+    if (!prediction.ok || !prediction.imageUrl || !prediction.predictedCondition || !prediction.mangroveStatus) {
+      return { ok: false, status: prediction.status, error: prediction.error ?? "Unable to analyze the replacement photo." };
     }
-    target.image_url = imgCheck.imageUrl;
+    const currentIndex = store.captures.indexOf(target);
+    if (currentIndex < 0 || target.image_url !== previousImage) {
+      return { ok: false, status: 409, error: "This photo changed while it was being analyzed. Reopen it and try again." };
+    }
+    aiAnalysis = prediction.aiAnalysis;
+    const replacement = applyPersonScan({
+      ...target,
+      person_scan_model: void 0,
+      image_url: prediction.imageUrl,
+      plant_condition: prediction.predictedCondition,
+      mangrove_status: prediction.mangroveStatus,
+      confidence: prediction.confidence ?? target.confidence,
+      model_version: prediction.modelVersion,
+      discoloration_score: prediction.discolorationScore,
+      leaf_count: prediction.leafCount,
+      canopy_coverage_pct: prediction.canopyCoveragePct,
+      human_detected: Boolean(prediction.humanDetected),
+      physical_damage_detected: Boolean(prediction.physicalDamageDetected),
+      detections: prediction.detections ?? [],
+      upload_notes: notes || void 0,
+      verification_notes: notes || void 0,
+      verification_status: "Unverified",
+      ai_assessment: prediction.assessment,
+      ai_care_tips: aiAnalysis
+    }, parsePersonScan(b.personScan));
+    store.captures[currentIndex] = replacement;
+    return finish(replacement);
+  }
+  if (b.imageFingerprint !== void 0) {
+    const scan = parsePersonScan(b.personScan);
+    if (!scan) return { ok: false, status: 400, error: "A completed person scan is required." };
+    const fingerprint = crypto.createHash("sha256").update(target.image_url).digest("hex");
+    if (b.imageFingerprint !== fingerprint) {
+      return { ok: false, status: 409, error: "The photo changed during the scan. Reopen it and try again." };
+    }
+    const assessed = applyPersonScan(target, scan);
+    store.captures[store.captures.indexOf(target)] = assessed;
+    aiAnalysis = assessed.ai_care_tips;
+    return finish(assessed);
+  }
+  if (b.plantCondition !== "HEALTHY" && b.plantCondition !== "UNHEALTHY" && b.mangroveStatus === void 0) {
+    if (typeof b.notes === "string") {
+      target.upload_notes = notes || void 0;
+      target.verification_notes = notes || void 0;
+    }
+    aiAnalysis = target.ai_care_tips;
+    return finish(target);
   }
   const nextCondition = b.plantCondition === "UNHEALTHY" ? "UNHEALTHY" : b.plantCondition === "HEALTHY" ? "HEALTHY" : target.plant_condition ?? (target.mangrove_status === "HEALTHY" ? "HEALTHY" : "UNHEALTHY");
   const rawStatus = typeof b.mangroveStatus === "string" ? b.mangroveStatus.trim().toUpperCase() : "";
@@ -3447,7 +3781,6 @@ async function updateUploadedPlantCapture(store, captureId, rawBody, actorRole, 
   } else if (nextStatus === "HEALTHY") {
     nextStatus = "LEAF_DISCOLORATION";
   }
-  const notes = typeof b.notes === "string" ? b.notes.trim().slice(0, 400) : target.upload_notes ?? target.verification_notes ?? "";
   target.plant_condition = nextCondition;
   target.mangrove_status = nextStatus;
   target.physical_damage_detected = nextStatus === "PHYSICAL_DAMAGE";
@@ -3457,8 +3790,9 @@ async function updateUploadedPlantCapture(store, captureId, rawBody, actorRole, 
     {
       label: nextCondition === "HEALTHY" ? "healthy_rhizophora_baseline" : nextStatus.toLowerCase(),
       confidence: target.confidence ?? 1,
-      bbox: target.detections[0]?.bbox ?? [70, 55, 570, 425]
-    }
+      bbox: target.detections.find((box) => !isPersonBox(box))?.bbox ?? [70, 55, 570, 425]
+    },
+    ...target.detections.filter(isPersonBox)
   ];
   if (nextCondition === "HEALTHY") {
     target.verification_status = "Resolved";
@@ -3466,9 +3800,8 @@ async function updateUploadedPlantCapture(store, captureId, rawBody, actorRole, 
   } else if (target.verification_status === "Resolved") {
     target.verification_status = "Unverified";
   }
-  let aiAnalysis;
   if (nextCondition === "UNHEALTHY") {
-    const provider = b.provider === "gemini-4-hydrogen" || b.provider === "claude-opus-5.5" || b.provider === "gpt-astra" ? b.provider : "auto";
+    const provider = b.provider === "local" || b.provider === "gemini-4-hydrogen" || b.provider === "claude-opus-5.5" || b.provider === "gpt-astra" ? b.provider : "auto";
     const snapshot = target.sensor_snapshot;
     const question = [
       `A ${actorRole === "ADMIN" ? "Site Admin" : "Bantay Dagat Ranger"} (${actorName}) updated an UNHEALTHY Rhizophora apiculata observation (${formatHealthStatusLabel(nextStatus)}).`,
@@ -3491,37 +3824,27 @@ async function updateUploadedPlantCapture(store, captureId, rawBody, actorRole, 
         recommended_actions: buildRehabilitationCareTips(
           nextStatus,
           notes,
-          snapshot.ph,
-          snapshot.salinity_ppt,
-          snapshot.water_temp_c,
-          snapshot.water_level_cm
+          snapshot?.ph,
+          snapshot?.salinity_ppt,
+          snapshot?.water_temp_c,
+          snapshot?.water_level_cm
         )
       };
     }
     target.ai_care_tips = aiAnalysis;
   }
-  appendAuditLog(
-    store,
-    actorRole,
-    "EDIT_PLANT_PHOTO",
-    target.id,
-    `${actorRole === "ADMIN" ? "Admin" : "Ranger"} (${actorName}) updated photo ${target.id} (${nextCondition}, ${formatHealthStatusLabel(nextStatus)}).`,
-    actorName
-  );
-  store.lastSyncedAt = (/* @__PURE__ */ new Date()).toISOString();
-  return {
-    ok: true,
-    status: 200,
-    capture: target,
-    aiAnalysis
-  };
+  return finish(target);
 }
 function deleteUploadedPlantCapture(store, captureId, actorRole, actorName) {
   const index = store.captures.findIndex((c) => c.id === captureId);
   if (index < 0) {
+    if (store.deletedCaptureIds.has(captureId)) {
+      return { ok: true, status: 200, deletedId: captureId };
+    }
     return { ok: false, status: 404, error: `Photo record ${captureId} not found.` };
   }
   const [removed] = store.captures.splice(index, 1);
+  store.deletedCaptureIds.add(captureId);
   store.alerts = store.alerts.filter((a) => a.capture_id !== captureId);
   appendAuditLog(
     store,
@@ -3554,6 +3877,9 @@ function hydrateServerlessStore(store) {
     if (Array.isArray(parsed.captures)) {
       store.captures = parsed.captures;
     }
+    if (Array.isArray(parsed.deletedCaptureIds)) {
+      store.deletedCaptureIds = new Set(parsed.deletedCaptureIds.filter((id) => typeof id === "string"));
+    }
     if (Array.isArray(parsed.alerts)) {
       store.alerts = parsed.alerts;
     }
@@ -3565,6 +3891,11 @@ function hydrateServerlessStore(store) {
     }
     if (Array.isArray(parsed.auditLogs)) {
       store.auditLogs = parsed.auditLogs;
+      for (const entry of parsed.auditLogs) {
+        if (entry.action === "DELETE_PLANT_PHOTO" && typeof entry.target === "string") {
+          store.deletedCaptureIds.add(entry.target);
+        }
+      }
     }
     if (parsed.deviceStatus && typeof parsed.deviceStatus === "object") {
       store.deviceStatus = parsed.deviceStatus;
@@ -3573,6 +3904,7 @@ function hydrateServerlessStore(store) {
       const envSecret = (process.env.RHIZOGUARD_SESSION_SECRET ?? "").trim();
       store.auth = {
         users: Array.isArray(parsed.auth.users) ? parsed.auth.users : [],
+        stationContacts: parsed.auth.stationContacts,
         adminPasscodeHash: parsed.auth.adminPasscodeHash,
         rangerPasscodeHash: parsed.auth.rangerPasscodeHash,
         sessionSecret: envSecret || parsed.auth.sessionSecret || store.auth.sessionSecret
@@ -3589,6 +3921,7 @@ function persistServerlessStore(store) {
     const payload = {
       readings: store.readings,
       captures: store.captures,
+      deletedCaptureIds: [...store.deletedCaptureIds],
       alerts: store.alerts,
       calibration: store.calibration,
       thresholds: store.thresholds,
@@ -3621,7 +3954,9 @@ function parseConfiguredCorsOrigins() {
 }
 function createRhizoGuardApp(options = {}) {
   const isServerless = Boolean(options.isServerless);
-  const port = options.port ?? (Number(process.env.PORT) || 3e3);
+  const appEnv = options.env ?? process.env;
+  const { authDatabase, captureDeletions } = options;
+  const port = options.port ?? (Number(appEnv.PORT) || 3e3);
   const app2 = express();
   app2.set("trust proxy", 1);
   app2.use((req, _res, next) => {
@@ -3652,9 +3987,18 @@ function createRhizoGuardApp(options = {}) {
     }
     next();
   });
-  const store = createInitialServerStore();
+  const store = createInitialServerStore(void 0, appEnv);
   if (isServerless) {
     hydrateServerlessStore(store);
+  }
+  for (const id of captureDeletions?.list() ?? []) store.deletedCaptureIds.add(id);
+  store.captures = store.captures.filter((capture) => !store.deletedCaptureIds.has(capture.id));
+  store.alerts = store.alerts.filter((alert) => !alert.capture_id || !store.deletedCaptureIds.has(alert.capture_id));
+  const configuredSessionSecret = appEnv.RHIZOGUARD_SESSION_SECRET?.trim();
+  if (authDatabase) {
+    authDatabase.initialize(store.auth);
+    store.auth = authDatabase.read();
+    if (configuredSessionSecret) store.auth.sessionSecret = configuredSessionSecret;
   }
   const saveIfServerless = () => {
     if (isServerless) {
@@ -3718,6 +4062,7 @@ data: ${JSON.stringify(payload)}
         return;
       }
       res.locals.actorRole = verified.role;
+      res.locals.actorUsername = verified.username;
       res.locals.displayName = verified.displayName;
       next();
     };
@@ -3738,7 +4083,7 @@ data: ${JSON.stringify(payload)}
         next();
         return;
       }
-      const configuredAgentToken = (process.env.RHIZOGUARD_AGENT_TOKEN ?? "").trim();
+      const configuredAgentToken = (appEnv.RHIZOGUARD_AGENT_TOKEN ?? "").trim();
       if (configuredAgentToken && verifyAgentBearerToken(req.headers.authorization, configuredAgentToken)) {
         res.locals.actorRole = "ADMIN";
         next();
@@ -3806,7 +4151,7 @@ data: ${JSON.stringify({
     });
   });
   app2.get("/api/ai/capabilities", (_req, res) => {
-    res.json(getAiCapabilities(process.env));
+    res.json(getAiCapabilities(appEnv));
   });
   app2.get("/api/openapi.json", (req, res) => {
     const origin = resolveRequestOrigin(req);
@@ -3814,11 +4159,11 @@ data: ${JSON.stringify({
   });
   app2.get("/api/ai/tools", (req, res) => {
     const origin = resolveRequestOrigin(req);
-    const capabilities = getAiCapabilities(process.env);
+    const capabilities = getAiCapabilities(appEnv);
     res.json({
       models: {
         gemini_4_hydrogen: capabilities.providers.find((p) => p.id === "gemini-4-hydrogen")?.model ?? "gemini-4-hydrogen",
-        gpt_astra: capabilities.providers.find((p) => p.id === "gpt-astra")?.model ?? "gpt-astra",
+        gpt_astra: capabilities.providers.find((p) => p.id === "gpt-astra")?.model,
         claude_opus_5_5: capabilities.providers.find((p) => p.id === "claude-opus-5.5")?.model ?? "claude-opus-5-5"
       },
       openai_tools: buildOpenAiToolsSchema(),
@@ -3840,13 +4185,13 @@ data: ${JSON.stringify({
   app2.get("/api/ai/context", (_req, res) => {
     res.json(buildAgentContextPayload(store));
   });
-  app2.post("/api/ai/analyze", async (req, res) => {
+  app2.post("/api/ai/analyze", requireSessionOrAgent(["ADMIN", "PERSONNEL"]), async (req, res) => {
     const parsed = validateAnalyzeInput(req.body);
     if (!parsed.ok || !parsed.data) {
       res.status(400).json({ ok: false, error: parsed.error ?? "Invalid analysis request." });
       return;
     }
-    const result = await dispatchProviderInference(store, parsed.data, process.env);
+    const result = await dispatchProviderInference(store, parsed.data, appEnv);
     res.json(result);
   });
   app2.post("/api/ai/mcp", requireAgentAuth, (req, res) => {
@@ -3854,23 +4199,90 @@ data: ${JSON.stringify({
     saveIfServerless();
     res.status(status).json(body);
   });
+  function accountStorageError(res, error) {
+    console.error("RhizoGuard account database error:", error);
+    res.status(503).json({ ok: false, error: "Account storage is unavailable. Please try again." });
+  }
+  app2.use("/api/auth", (_req, res, next) => {
+    try {
+      if (authDatabase) {
+        store.auth = authDatabase.read();
+        if (configuredSessionSecret) store.auth.sessionSecret = configuredSessionSecret;
+      }
+    } catch (error) {
+      accountStorageError(res, error);
+      return;
+    }
+    next();
+  });
+  function sendAuthChange(res, change) {
+    const previousAuth = store.auth;
+    const previousAuditLogs = store.auditLogs;
+    try {
+      const result = authDatabase ? authDatabase.write((state) => {
+        store.auth = state;
+        if (configuredSessionSecret) store.auth.sessionSecret = configuredSessionSecret;
+        return change();
+      }) : change();
+      if (result.ok) saveIfServerless();
+      res.status(result.status).json(result);
+    } catch (error) {
+      store.auth = previousAuth;
+      store.auditLogs = previousAuditLogs;
+      accountStorageError(res, error);
+    }
+  }
+  function loadNotificationAccount(_req, res, next) {
+    try {
+      const { actorUsername } = res.locals;
+      const auth = authDatabase?.read() ?? store.auth;
+      store.auth.stationContacts = auth.stationContacts;
+      res.locals.notificationAccount = auth.users.find((account) => account.username === actorUsername);
+      next();
+    } catch (error) {
+      accountStorageError(res, error);
+    }
+  }
+  app2.get("/api/auth/notification-profile", requireSessionRole(["ADMIN", "PERSONNEL"]), loadNotificationAccount, (_req, res) => {
+    const account = res.locals.notificationAccount;
+    if (!account) {
+      res.status(403).json({ ok: false, error: "Sign in with an individual staff account to manage notification contacts." });
+      return;
+    }
+    res.json({ ok: true, contacts: account.contacts ?? null });
+  });
+  app2.patch("/api/auth/notification-profile", requireSessionRole(["ADMIN", "PERSONNEL"]), (req, res) => {
+    const contacts = validateAccountContacts(req.body ?? {});
+    if (!contacts.ok) {
+      res.status(400).json(contacts);
+      return;
+    }
+    sendAuthChange(res, () => {
+      const account = store.auth.users.find((user) => user.username === res.locals.actorUsername);
+      if (!account) return { ok: false, status: 403, error: "Sign in with an individual staff account." };
+      const assigned = getStationId(account.contacts?.stationId);
+      if (assigned && assigned !== contacts.contacts.stationId) {
+        return { ok: false, status: 403, error: "Ask an Admin to change your assigned station." };
+      }
+      account.contacts = contacts.contacts;
+      return { ok: true, status: 200, contacts: account.contacts };
+    });
+  });
   app2.get("/api/auth/status", (_req, res) => {
     res.json({
       ok: true,
-      ...getAuthStatus(store, process.env)
+      ...getAuthStatus(store, appEnv)
     });
   });
   app2.post("/api/auth/register", (req, res) => {
-    const verified = verifySessionToken(req.headers.authorization, store.auth.sessionSecret);
-    const actorRole = verified.valid && verified.role === "ADMIN" ? "ADMIN" : void 0;
-    const result = registerUserAccount(store, req.body, process.env, actorRole);
-    if (result.ok) saveIfServerless();
-    res.status(result.status).json(result);
+    sendAuthChange(res, () => {
+      const verified = verifySessionToken(req.headers.authorization, store.auth.sessionSecret);
+      const actorRole = verified.valid && verified.role === "ADMIN" ? "ADMIN" : void 0;
+      return registerUserAccount(store, req.body, appEnv, actorRole);
+    });
   });
   app2.post("/api/auth/setup", (req, res) => {
-    const result = claimInitialPasscode(store, req.body, process.env);
-    if (result.ok) saveIfServerless();
-    res.status(result.status).json(result);
+    sendAuthChange(res, () => claimInitialPasscode(store, req.body, appEnv));
   });
   app2.post("/api/auth/login", (req, res) => {
     const body = req.body && typeof req.body === "object" ? req.body : {};
@@ -3880,7 +4292,7 @@ data: ${JSON.stringify({
       res.status(result2.status).json(result2);
       return;
     }
-    const result = authenticateRoleLogin(store, body, process.env);
+    const result = authenticateRoleLogin(store, body, appEnv);
     if (result.ok) saveIfServerless();
     res.status(result.status).json(result);
   });
@@ -3895,11 +4307,96 @@ data: ${JSON.stringify({
   app2.get("/api/auth/accounts", requireSessionRole(["ADMIN"]), (_req, res) => {
     res.json({ ok: true, accounts: listRegisteredAccounts(store) });
   });
+  function canManageStaffContacts(username) {
+    return username === void 0 || store.auth.users.some((user) => user.username === username && user.role === "ADMIN");
+  }
+  function readStationContacts(stationId) {
+    return store.auth.stationContacts?.[stationId] ?? [];
+  }
+  app2.get("/api/auth/stations/:stationId/contacts", requireSessionRole(["ADMIN"]), (req, res) => {
+    if (!canManageStaffContacts(res.locals.actorUsername)) {
+      res.status(403).json({ ok: false, error: "Admin access is required to manage station contacts." });
+      return;
+    }
+    const stationId = getStationId(req.params.stationId);
+    if (!stationId) {
+      res.status(404).json({ ok: false, error: "Station not found." });
+      return;
+    }
+    const contacts = readStationContacts(stationId);
+    res.json({ ok: true, contacts, revision: stationContactRevision(contacts) });
+  });
+  app2.patch("/api/auth/stations/:stationId/contacts", requireSessionRole(["ADMIN"]), (req, res) => {
+    const stationId = getStationId(req.params.stationId);
+    if (!stationId) {
+      res.status(404).json({ ok: false, error: "Station not found." });
+      return;
+    }
+    const parsed = validateStationContacts(req.body?.contacts);
+    if (!parsed.ok) {
+      res.status(400).json(parsed);
+      return;
+    }
+    sendAuthChange(res, () => {
+      if (!canManageStaffContacts(res.locals.actorUsername)) {
+        return { ok: false, status: 403, error: "Admin access is required to manage station contacts." };
+      }
+      if (req.body?.revision !== stationContactRevision(readStationContacts(stationId))) {
+        return { ok: false, status: 409, error: "The station contacts changed. Reload the list before saving." };
+      }
+      store.auth.stationContacts = { ...store.auth.stationContacts, [stationId]: parsed.contacts };
+      appendAuditLog(
+        store,
+        "ADMIN",
+        "UPDATE_STATION_CONTACTS",
+        stationId,
+        "Updated the station alert contact list.",
+        res.locals.displayName,
+        res.locals.actorUsername
+      );
+      return { ok: true, status: 200, contacts: parsed.contacts, revision: stationContactRevision(parsed.contacts) };
+    });
+  });
+  app2.get("/api/auth/accounts/:accountId/notification-profile", requireSessionRole(["ADMIN"]), (req, res) => {
+    if (!canManageStaffContacts(res.locals.actorUsername)) {
+      res.status(403).json({ ok: false, error: "Admin access is required to view staff contacts." });
+      return;
+    }
+    const account = store.auth.users.find((user) => user.id === req.params.accountId);
+    if (!account) {
+      res.status(404).json({ ok: false, error: "Staff account not found." });
+      return;
+    }
+    res.json({ ok: true, contacts: account.contacts ?? null });
+  });
+  app2.patch("/api/auth/accounts/:accountId/notification-profile", requireSessionRole(["ADMIN"]), (req, res) => {
+    const contacts = validateAccountContacts(req.body ?? {});
+    if (!contacts.ok) {
+      res.status(400).json(contacts);
+      return;
+    }
+    sendAuthChange(res, () => {
+      if (!canManageStaffContacts(res.locals.actorUsername)) {
+        return { ok: false, status: 403, error: "Admin access is required to edit staff contacts." };
+      }
+      const account = store.auth.users.find((user) => user.id === req.params.accountId);
+      if (!account) return { ok: false, status: 404, error: "Staff account not found." };
+      account.contacts = contacts.contacts;
+      appendAuditLog(
+        store,
+        "ADMIN",
+        "AUTH_UPDATE_CONTACTS",
+        account.id,
+        "Updated notification contacts for " + account.displayName + ".",
+        res.locals.displayName,
+        res.locals.actorUsername
+      );
+      return { ok: true, status: 200, contacts: account.contacts };
+    });
+  });
   app2.patch("/api/auth/accounts/:accountId/role", requireSessionRole(["ADMIN"]), (req, res) => {
     const accountId = String(req.params.accountId ?? "");
-    const result = updateAccountRoleByAdmin(store, accountId, req.body);
-    if (result.ok) saveIfServerless();
-    res.status(result.status).json(result);
+    sendAuthChange(res, () => updateAccountRoleByAdmin(store, accountId, req.body));
   });
   app2.get("/api/auth/me", (req, res) => {
     const verified = verifySessionToken(req.headers.authorization, store.auth.sessionSecret);
@@ -3916,15 +4413,14 @@ data: ${JSON.stringify({
     });
   });
   app2.post("/api/auth/ranger-passcode", requireSessionRole(["ADMIN"]), (req, res) => {
-    const result = updateRangerPasscodeByAdmin(store, req.body, process.env);
-    if (result.ok) saveIfServerless();
-    res.status(result.status).json(result);
+    sendAuthChange(res, () => updateRangerPasscodeByAdmin(store, req.body, appEnv));
   });
   app2.get("/api/telemetry/state", (_req, res) => {
     res.json({
       ok: true,
       readings: store.readings,
       captures: store.captures,
+      deletedCaptureIds: [...store.deletedCaptureIds],
       alerts: store.alerts,
       calibration: store.calibration,
       thresholds: store.thresholds,
@@ -3932,6 +4428,106 @@ data: ${JSON.stringify({
       deviceStatus: store.deviceStatus,
       lastSyncedAt: store.lastSyncedAt
     });
+  });
+  const recentDispatches = /* @__PURE__ */ new Map();
+  const inFlightAlerts = /* @__PURE__ */ new Set();
+  const acceptedContacts = /* @__PURE__ */ new Map();
+  app2.post("/api/telemetry/alerts/:alertId/notify", requireSessionRole(["ADMIN", "PERSONNEL"]), loadNotificationAccount, async (req, res) => {
+    const account = res.locals.notificationAccount;
+    if (!account) {
+      res.status(403).json({ ok: false, error: "Sign in with an individual staff account to send alerts." });
+      return;
+    }
+    const alert = store.alerts.find((item) => item.id === req.params.alertId);
+    if (!alert) {
+      res.status(404).json({ ok: false, error: "This alert is unavailable on the server. Refresh Alerts and try again." });
+      return;
+    }
+    const stationId = getStationId(alert.station_id);
+    if (!stationId) {
+      res.status(409).json({ ok: false, error: "This alert has no fixed source station. Station alerts must come from Station 01 or Station 02." });
+      return;
+    }
+    const contacts = readStationContacts(stationId);
+    if (!contacts.length) {
+      res.status(409).json({
+        ok: false,
+        missingStationContacts: stationId,
+        error: "Add a contact for " + stationId + " in Devices & setup \u2192 Station contacts before sending this alert."
+      });
+      return;
+    }
+    const requestedChannel = req.body?.channel;
+    const channels = ALERT_CHANNELS.filter((channel) => requestedChannel === void 0 || channel === requestedChannel);
+    if (!channels.length) {
+      res.status(400).json({ ok: false, error: "Choose Email or SMS." });
+      return;
+    }
+    const targets = contacts.flatMap((contact, index) => {
+      const delivery = createAlertDelivery(appEnv, alert, contact, getStationId(account.contacts?.stationId));
+      return channels.map((channel) => {
+        const address = channel === "Email" ? contact.gmail : contact.phone;
+        return {
+          key: channel + ":" + address,
+          channel,
+          address,
+          name: contact.name,
+          label: "Station contact " + (index + 1),
+          request: delivery[channel]
+        };
+      });
+    });
+    const now = Date.now();
+    for (const [key, expiresAt] of recentDispatches) {
+      if (expiresAt <= now) recentDispatches.delete(key);
+    }
+    for (const [key, entry] of acceptedContacts) {
+      if (entry.expiresAt <= now && !inFlightAlerts.has(key)) acceptedContacts.delete(key);
+    }
+    const alertKey = stationId + ":" + alert.id;
+    const prior = acceptedContacts.get(alertKey)?.records ?? /* @__PURE__ */ new Map();
+    const pending = targets.flatMap((target) => target.request && !prior.has(target.key) ? [{ ...target, request: target.request }] : []);
+    if (inFlightAlerts.has(alertKey) || pending.length && recentDispatches.has(account.id)) {
+      res.status(429).json({ ok: false, error: "A notification was just requested. Wait 30 seconds and try again." });
+      return;
+    }
+    inFlightAlerts.add(alertKey);
+    if (pending.length) recentDispatches.set(account.id, now + 3e4);
+    try {
+      const attempts = await Promise.all(pending.map(async (target) => ({
+        key: target.key,
+        record: await sendAlertChannel(alert.id, target.channel, target.request, target.label)
+      })));
+      const records = attempts.map((attempt) => attempt.record);
+      for (const { key, record } of attempts) {
+        if (record.status === "Sent") prior.set(key, record);
+      }
+      if (records.length) {
+        acceptedContacts.set(alertKey, { expiresAt: now + 10 * 6e4, records: prior });
+        const currentAlert = store.alerts.find((item) => item.id === alert.id);
+        if (currentAlert) currentAlert.notifications = [...records, ...currentAlert.notifications];
+        appendAuditLog(
+          store,
+          account.role,
+          "DISPATCH_LGU_CONTACTS",
+          alert.id,
+          records.map((record) => record.channel + ": " + record.status).join(", "),
+          account.displayName,
+          account.username
+        );
+        store.lastSyncedAt = (/* @__PURE__ */ new Date()).toISOString();
+        saveIfServerless();
+        broadcastSseEvent("alert_notification", { alertId: alert.id });
+      }
+      const drafts = targets.filter((target) => !prior.has(target.key)).map(({ channel, address, name }) => ({ channel, address, name }));
+      const accepted = targets.flatMap((target) => {
+        const record = prior.get(target.key);
+        return record ? [record] : [];
+      });
+      res.json({ ok: true, records: [...records.filter((record) => record.status === "Failed"), ...accepted], drafts });
+    } finally {
+      inFlightAlerts.delete(alertKey);
+    }
   });
   app2.get("/api/telemetry/audit", (_req, res) => {
     res.json({ ok: true, auditLogs: store.auditLogs });
@@ -3946,15 +4542,25 @@ data: ${JSON.stringify({
       store.readings = body.readings.slice(-96);
     }
     if (Array.isArray(body.captures) && body.captures.length > 0) {
-      const incoming = body.captures;
-      const seen = new Set(incoming.map((c) => c.id));
-      const serverOnlyUploads = store.captures.filter(
-        (c) => !seen.has(c.id) && Boolean(c.uploaded_by_role)
-      );
-      store.captures = [...serverOnlyUploads, ...incoming].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)).slice(0, 60);
+      const incoming = body.captures.filter((capture) => !store.deletedCaptureIds.has(capture.id));
+      if (incoming.length > 0) {
+        const seen = new Set(incoming.map((capture) => capture.id));
+        const serverOnlyUploads = store.captures.filter(
+          (capture) => !seen.has(capture.id) && Boolean(capture.uploaded_by_role)
+        );
+        store.captures = [...serverOnlyUploads, ...incoming].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)).slice(0, 60);
+      }
     }
     if (Array.isArray(body.alerts)) {
-      store.alerts = body.alerts.slice(0, 100);
+      const byId = new Map(store.alerts.map((alert) => [alert.id, alert]));
+      store.alerts = body.alerts.filter((alert) => !alert.capture_id || !store.deletedCaptureIds.has(alert.capture_id)).slice(0, 100).map((alert) => {
+        const incoming = Array.isArray(alert.notifications) ? alert.notifications : [];
+        const serverRecords = byId.get(alert.id)?.notifications ?? [];
+        const acknowledged = new Set(incoming.filter((record) => record.status === "Acknowledged").map((record) => record.id));
+        const contacts = serverRecords.filter((record) => record.channel === "Email" || record.channel === "SMS").map((record) => record.status === "Sent" && acknowledged.has(record.id) ? { ...record, status: "Acknowledged" } : record);
+        const other = incoming.filter((record) => record.channel !== "Email" && record.channel !== "SMS");
+        return { ...alert, notifications: [...contacts, ...other] };
+      });
     }
     if (body.calibration && typeof body.calibration === "object") {
       store.calibration = body.calibration;
@@ -3979,18 +4585,27 @@ data: ${JSON.stringify({
   app2.post(
     "/api/captures/analyze-photo",
     requireSessionRole(["ADMIN", "PERSONNEL"]),
+    loadNotificationAccount,
     async (req, res) => {
-      const result = await predictMangrovePhotoWithAi(store, req.body, process.env);
+      const account = res.locals.notificationAccount;
+      const result = await predictMangrovePhotoWithAi(store, req.body, appEnv, void 0, getStationId(account?.contacts?.stationId));
       res.status(result.status).json(result);
     }
   );
   app2.post(
     "/api/captures/upload",
     requireSessionRole(["ADMIN", "PERSONNEL"]),
+    loadNotificationAccount,
     async (req, res) => {
       const actorRole = res.locals.actorRole ?? "PERSONNEL";
       const actorName = typeof res.locals.displayName === "string" && res.locals.displayName.trim() ? res.locals.displayName.trim() : actorRole === "ADMIN" ? "Site Admin" : "Field Ranger";
-      const result = await registerUploadedPlantCapture(store, req.body, actorRole, actorName, process.env);
+      const account = res.locals.notificationAccount;
+      const stationId = getStationId(account?.contacts?.stationId);
+      if (account && !stationId) {
+        res.status(409).json({ ok: false, error: "Choose your assigned station in Notification contacts before saving a sighting." });
+        return;
+      }
+      const result = await registerUploadedPlantCapture(store, req.body, actorRole, actorName, appEnv, stationId);
       if (!result.ok) {
         res.status(result.status).json(result);
         return;
@@ -4024,7 +4639,7 @@ data: ${JSON.stringify({
         req.body,
         actorRole,
         actorName,
-        process.env
+        appEnv
       );
       if (!result.ok) {
         res.status(result.status).json(result);
@@ -4046,8 +4661,21 @@ data: ${JSON.stringify({
     requireSessionRole(["ADMIN", "PERSONNEL"]),
     (req, res) => {
       const captureId = String(req.params.captureId ?? "");
+      if (store.deletedCaptureIds.has(captureId)) {
+        res.json({ ok: true, deletedId: captureId, auditLogs: store.auditLogs });
+        return;
+      }
       const actorRole = res.locals.actorRole ?? "PERSONNEL";
       const actorName = typeof res.locals.displayName === "string" && res.locals.displayName.trim() ? res.locals.displayName.trim() : actorRole === "ADMIN" ? "Site Admin" : "Field Ranger";
+      if (captureDeletions && store.captures.some((capture) => capture.id === captureId)) {
+        try {
+          captureDeletions.record(captureId);
+        } catch (error) {
+          console.error("RhizoGuard could not save capture deletion:", error);
+          res.status(503).json({ ok: false, error: "The removal could not be saved. Please try again." });
+          return;
+        }
+      }
       const result = deleteUploadedPlantCapture(store, captureId, actorRole, actorName);
       if (!result.ok) {
         res.status(result.status).json(result);

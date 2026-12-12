@@ -53,17 +53,24 @@ import {
   VISION_IMAGE_PATHS,
 } from '../services/seedData.ts';
 
+import { validateAccountContacts, type AccountContacts, type StationContact } from '../utils/accountContacts.ts';
+import { getStationId, type StationId } from '../utils/stations.ts';
+import { latestWaterReading } from '../utils/waterAssessment.ts';
+import { applyPersonScan, isPersonBox, parsePersonScan } from '../utils/personScan.ts';
+
 export interface RegisteredUserRecord {
   id: string;
   username: string;
   displayName: string;
   role: UserRole;
   passwordHash: string;
+  contacts?: AccountContacts;
   createdAt: string;
 }
 
 export interface ServerAuthState {
   users: RegisteredUserRecord[];
+  stationContacts?: Partial<Record<StationId, StationContact[]>>;
   adminPasscodeHash?: string;
   rangerPasscodeHash?: string;
   sessionSecret: string;
@@ -72,6 +79,7 @@ export interface ServerAuthState {
 export interface ServerTelemetryStore {
   readings: SensorReading[];
   captures: VisionCapture[];
+  deletedCaptureIds: Set<string>;
   alerts: IncidentAlert[];
   calibration: CalibrationConfig;
   thresholds: AlertThresholds;
@@ -91,6 +99,7 @@ export function createInitialServerStore(
   return {
     readings,
     captures: createSeedVisionCaptures(anchorIso),
+    deletedCaptureIds: new Set(),
     alerts: createSeedAlerts(anchorIso),
     calibration: { ...DEFAULT_CALIBRATION },
     thresholds: {
@@ -539,6 +548,7 @@ function toSafeAccountSummary(record: RegisteredUserRecord): RegisteredAccountSu
     username: record.username,
     displayName: record.displayName,
     role: record.role,
+    stationId: record.contacts?.stationId,
     createdAt: record.createdAt,
   };
 }
@@ -592,6 +602,9 @@ export function registerUserAccount(
     };
   }
 
+  const contacts = validateAccountContacts(b);
+  if (!contacts.ok) return { ...contacts, status: 400 };
+
   // Privilege boundary check for ADMIN registration:
   // Once at least one Admin account is registered (or explicit Station Admin Code is set),
   // additional Admin self-registrations require either an existing Admin session or the Station Admin Code.
@@ -621,6 +634,7 @@ export function registerUserAccount(
     displayName,
     role,
     passwordHash: hashPasscode(password),
+    contacts: contacts.contacts,
     createdAt: new Date().toISOString(),
   };
 
@@ -629,7 +643,7 @@ export function registerUserAccount(
     store,
     actorRole ?? role,
     'AUTH_REGISTER',
-    STATION_ID,
+    contacts.contacts.stationId,
     `Created ${role === 'PERSONNEL' ? 'Ranger' : 'Admin'} account for ${displayName} (${username}).`,
     displayName,
     username
@@ -678,7 +692,7 @@ export function authenticateAccountLogin(
     user.displayName,
     user.username
   );
-  return { ok: true, status: 200, session };
+  return { ok: true, status: 200, session: { ...session, stationId: user.contacts?.stationId } };
 }
 
 export function recordLogoutAudit(
@@ -738,13 +752,56 @@ export function updateAccountRoleByAdmin(
   return { ok: true, status: 200, account: toSafeAccountSummary(target) };
 }
 
+const DEFAULT_OPENAI_MODEL = 'gpt-6.1-terra';
+
+async function requestOpenAiJson(
+  env: Record<string, string | undefined>,
+  model: string,
+  systemPrompt: string,
+  prompt: string,
+  imageDataUrl?: string
+): Promise<{ status: number; text: string | null }> {
+  const baseUrl = validateExternalBaseUrl(env.OPENAI_BASE_URL, 'https://api.openai.com/v1');
+  const content = imageDataUrl
+    ? [
+        { type: 'text', text: prompt },
+        { type: 'image_url', image_url: { url: imageDataUrl } },
+      ]
+    : prompt;
+  const res = await fetch(`${baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${env.OPENAI_API_KEY?.trim()}`,
+    },
+    signal: AbortSignal.timeout(30_000),
+    body: JSON.stringify({
+      model,
+      store: false,
+      max_completion_tokens: 2400,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content },
+      ],
+    }),
+  });
+  if (!res.ok) return { status: res.status, text: null };
+  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  return { status: res.status, text: json.choices?.[0]?.message?.content ?? '' };
+}
+
 export function getAiCapabilities(env: Record<string, string | undefined>): AiCapabilities {
+  const localOnly = env.RHIZOGUARD_AI_MODE?.trim().toLowerCase() === 'local';
   const geminiKey = (env.GEMINI_API_KEY ?? '').trim();
   const openaiKey = (env.OPENAI_API_KEY ?? '').trim();
   const anthropicKey = (env.ANTHROPIC_API_KEY ?? '').trim();
 
   const geminiModel = 'gemini-4-hydrogen';
-  const gptAstraModel = (env.GPT_ASTRA_MODEL ?? '').trim() || 'gpt-astra';
+  const configuredOpenAiModel = env.OPENAI_MODEL?.trim() || env.GPT_ASTRA_MODEL?.trim();
+  const openAiModel = configuredOpenAiModel && configuredOpenAiModel !== 'gpt-astra'
+    ? configuredOpenAiModel
+    : DEFAULT_OPENAI_MODEL;
   const claudeOpusModel = (env.CLAUDE_OPUS_MODEL ?? '').trim() || 'claude-opus-5-5';
 
   const providers: AiProviderStatus[] = [
@@ -753,15 +810,15 @@ export function getAiCapabilities(env: Record<string, string | undefined>): AiCa
       label: 'Gemini 4 Hydrogen',
       vendor: 'Google',
       model: geminiModel,
-      configured: geminiKey.length > 0 && !geminiKey.startsWith('MY_'),
+      configured: !localOnly && geminiKey.length > 0 && !geminiKey.startsWith('MY_'),
       endpointPath: '/api/ai/analyze',
     },
     {
       id: 'gpt-astra',
-      label: 'GPT Astra',
+      label: 'OpenAI',
       vendor: 'OpenAI',
-      model: gptAstraModel,
-      configured: openaiKey.length > 0 && !openaiKey.startsWith('MY_'),
+      model: openAiModel,
+      configured: !localOnly && openaiKey.length > 0 && !openaiKey.startsWith('MY_'),
       endpointPath: '/api/ai/analyze',
     },
     {
@@ -769,13 +826,14 @@ export function getAiCapabilities(env: Record<string, string | undefined>): AiCa
       label: 'Claude Opus 5.5',
       vendor: 'Anthropic',
       model: claudeOpusModel,
-      configured: anthropicKey.length > 0 && !anthropicKey.startsWith('MY_'),
+      configured: !localOnly && anthropicKey.length > 0 && !anthropicKey.startsWith('MY_'),
       endpointPath: '/api/ai/analyze',
     },
   ];
 
   return {
     providers,
+    localOnly,
     agentEndpoints: {
       openapi: '/api/openapi.json',
       tools: '/api/ai/tools',
@@ -792,7 +850,8 @@ export function getAiCapabilities(env: Record<string, string | undefined>): AiCa
 export function resolveEffectiveProvider(
   requested: AiProviderTarget | undefined,
   capabilities: AiCapabilities
-): 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5' {
+): Exclude<AiProviderTarget, 'auto'> {
+  if (capabilities.localOnly || requested === 'local') return 'local';
   if (
     requested === 'gemini-4-hydrogen' ||
     requested === 'gpt-astra' ||
@@ -801,7 +860,7 @@ export function resolveEffectiveProvider(
     return requested;
   }
   const configured = capabilities.providers.find((p) => p.configured);
-  return configured ? configured.id : 'gpt-astra';
+  return configured ? configured.id : 'local';
 }
 
 export interface NormalizedAnalyzeInput {
@@ -826,6 +885,7 @@ export function validateAnalyzeInput(rawBody: unknown): {
     providerRaw === 'gemini-4-hydrogen' ||
     providerRaw === 'gpt-astra' ||
     providerRaw === 'claude-opus-5.5' ||
+    providerRaw === 'local' ||
     providerRaw === 'auto'
       ? providerRaw
       : 'auto';
@@ -1030,7 +1090,7 @@ export function parseStructuredAiJson(rawText: string): Partial<{
 export function buildDeterministicSynthesis(
   store: ServerTelemetryStore,
   input: NormalizedAnalyzeInput,
-  provider: 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5',
+  provider: AiAnalysisResult['provider'],
   model: string,
   integrationStatus: AiAnalysisResult['integration_status'],
   statusNote?: string
@@ -1043,19 +1103,19 @@ export function buildDeterministicSynthesis(
     ? store.alerts.find((a) => a.id === input.alertId)
     : store.alerts.find((a) => !a.acknowledged);
 
-  const phVal = (targetCapture?.sensor_snapshot.ph ?? latest?.calibrated.ph ?? 7.4).toFixed(2);
+  const phVal = (targetCapture?.sensor_snapshot?.ph ?? latest?.calibrated.ph ?? 7.4).toFixed(2);
   const salVal = (
-    targetCapture?.sensor_snapshot.salinity_ppt ??
+    targetCapture?.sensor_snapshot?.salinity_ppt ??
     latest?.calibrated.salinity_ppt ??
     23.0
   ).toFixed(1);
   const tempVal = (
-    targetCapture?.sensor_snapshot.water_temp_c ??
+    targetCapture?.sensor_snapshot?.water_temp_c ??
     latest?.calibrated.water_temp_c ??
     28.0
   ).toFixed(1);
   const tideVal = (
-    targetCapture?.sensor_snapshot.water_level_cm ??
+    targetCapture?.sensor_snapshot?.water_level_cm ??
     latest?.calibrated.water_level_cm ??
     70.0
   ).toFixed(1);
@@ -1129,6 +1189,9 @@ export async function dispatchProviderInference(
 ): Promise<AiAnalysisResult> {
   const capabilities = getAiCapabilities(env);
   const provider = resolveEffectiveProvider(input.provider, capabilities);
+  if (provider === 'local') {
+    return buildDeterministicSynthesis(store, input, 'local', 'rhizoguard-telemetry', 'local');
+  }
   const providerMeta = capabilities.providers.find((p) => p.id === provider)!;
   const model = input.modelOverride || providerMeta.model;
 
@@ -1188,52 +1251,30 @@ export async function dispatchProviderInference(
     }
 
     if (provider === 'gpt-astra') {
-      const baseUrl = validateExternalBaseUrl(env.OPENAI_BASE_URL, 'https://api.openai.com/v1');
-      const res = await fetch(`${baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${env.OPENAI_API_KEY}`,
-        },
-        body: JSON.stringify({
-          model,
-          temperature: 0.2,
-          response_format: { type: 'json_object' },
-          messages: [
-            {
-              role: 'system',
-              content:
-                'You are an estuarine mangrove conservation specialist. Return only valid JSON.',
-            },
-            { role: 'user', content: prompt },
-          ],
-        }),
-      });
-
+      const { status, text } = await requestOpenAiJson(
+        env, model, 'You are an estuarine mangrove conservation specialist. Return only valid JSON.', prompt
+      );
       const latencyMs = Math.max(1, Date.now() - startedAt);
-      if (!res.ok) {
+      if (text === null) {
         return buildDeterministicSynthesis(
-          store,
-          input,
-          provider,
-          model,
-          'upstream_error',
-          `OpenAI endpoint returned HTTP ${res.status}; showing deterministic telemetry synthesis.`
+          store, input, provider, model, 'upstream_error',
+          `OpenAI returned HTTP ${status}. Showing the built-in telemetry summary.`
         );
       }
-
-      const json = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      const rawText = json.choices?.[0]?.message?.content ?? '';
-      const parsed = parseStructuredAiJson(rawText);
+      const parsed = parseStructuredAiJson(text);
+      if (!parsed?.summary) {
+        return buildDeterministicSynthesis(
+          store, input, provider, model, 'upstream_error',
+          'OpenAI returned no readable summary. Showing the built-in telemetry summary.'
+        );
+      }
       const fallback = buildDeterministicSynthesis(store, input, provider, model, 'connected');
       return {
         ...fallback,
         mode: 'live_ai',
         latency_ms: latencyMs,
         integration_status: 'connected',
-        summary: parsed?.summary || rawText.slice(0, 280) || fallback.summary,
+        summary: parsed.summary,
         visual_indicator_summary:
           parsed?.visual_indicator_summary || fallback.visual_indicator_summary,
         hydrology_correlation: parsed?.hydrology_correlation || fallback.hydrology_correlation,
@@ -1457,7 +1498,7 @@ export function buildOpenApiSpec(serverOrigin: string) {
                   properties: {
                     provider: {
                       type: 'string',
-                      enum: ['auto', 'gemini-4-hydrogen', 'gpt-astra', 'claude-opus-5.5'],
+                      enum: ['local', 'auto', 'gemini-4-hydrogen', 'gpt-astra', 'claude-opus-5.5'],
                     },
                     captureId: { type: 'string' },
                     alertId: { type: 'string' },
@@ -1538,7 +1579,7 @@ export function ingestServerPacket(
     if (
       shouldDebounceAlert(
         [...newAlerts, ...store.alerts],
-        { metric_key: v.metric_key, source: 'ESP32_HYDROLOGY', title: v.title },
+        { station_id: payload.station_id, metric_key: v.metric_key, source: 'ESP32_HYDROLOGY', title: v.title },
         payload.timestamp,
         10
       )
@@ -1598,7 +1639,7 @@ export function ingestServerPacket(
       threatEval.shouldAlert &&
       !shouldDebounceAlert(
         [...newAlerts, ...store.alerts],
-        { source: 'RPI5_VISION', title: threatEval.title },
+        { station_id: payload.station_id, source: 'RPI5_VISION', title: threatEval.title },
         payload.timestamp,
         10
       )
@@ -1732,7 +1773,7 @@ export function ingestBatchReadings(
       if (
         !shouldDebounceAlert(
           [...newAlerts, ...store.alerts],
-          { source: 'ESP32_HYDROLOGY', title: 'Sensor Probe Fault Detected' },
+          { station_id: stationId, source: 'ESP32_HYDROLOGY', title: 'Sensor Probe Fault Detected' },
           timestamp,
           10
         )
@@ -1777,7 +1818,7 @@ export function ingestBatchReadings(
       if (
         shouldDebounceAlert(
           [...newAlerts, ...store.alerts],
-          { metric_key: v.metric_key, source: 'ESP32_HYDROLOGY', title: v.title },
+          { station_id: stationId, metric_key: v.metric_key, source: 'ESP32_HYDROLOGY', title: v.title },
           timestamp,
           10
         )
@@ -1834,10 +1875,11 @@ export function registerCaptureStub(
   const status = (typeof b.mangrove_status === 'string'
     ? b.mangrove_status
     : 'HEALTHY') as MangroveHealthStatus;
-  const latestReading = store.readings[store.readings.length - 1];
+  const stationId = typeof b.station_id === 'string' && b.station_id.trim() ? b.station_id.trim() : STATION_ID;
+  const latestReading = latestWaterReading(store.readings, stationId);
   const capture: VisionCapture = {
     id: typeof b.id === 'string' && b.id.trim() ? b.id.trim() : `gw-cap-${Date.now()}`,
-    station_id: typeof b.station_id === 'string' && b.station_id ? b.station_id : STATION_ID,
+    station_id: stationId,
     timestamp:
       typeof b.timestamp === 'string' && !Number.isNaN(Date.parse(b.timestamp))
         ? b.timestamp
@@ -1855,14 +1897,11 @@ export function registerCaptureStub(
         ? b.image_url
         : VISION_IMAGE_PATHS.HEALTHY,
     verification_status: 'Unverified',
-    sensor_snapshot: latestReading?.calibrated ?? {
-      ph: 7.4,
-      ec_ms_cm: 38.4,
-      salinity_ppt: 24.5,
-      water_temp_c: 28.0,
-      water_level_cm: 70.0,
-    },
+    sensor_snapshot: latestReading?.calibrated,
   };
+  if (store.deletedCaptureIds.has(capture.id)) {
+    return { ok: false, error: 'This capture was already removed.' };
+  }
   store.captures = [capture, ...store.captures.filter((c) => c.id !== capture.id).slice(0, 59)];
   store.lastSyncedAt = new Date().toISOString();
   return { ok: true, capture };
@@ -1921,7 +1960,7 @@ export function recordDetections(
     evalRes.shouldAlert &&
     !shouldDebounceAlert(
       store.alerts,
-      { source: 'RPI5_VISION', title: evalRes.title },
+      { station_id: target.station_id, source: 'RPI5_VISION', title: evalRes.title },
       target.timestamp,
       10
     )
@@ -2429,10 +2468,10 @@ export function sanitizeUploadedImageSource(rawUrl: unknown): {
 function buildRehabilitationCareTips(
   status: MangroveHealthStatus,
   notes: string,
-  ph: number,
-  salinity: number,
-  tempC: number,
-  tideCm: number
+  ph: number | undefined,
+  salinity: number | undefined,
+  tempC: number | undefined,
+  tideCm: number | undefined
 ): string[] {
   const tips: string[] = [];
   if (status === 'LEAF_DISCOLORATION') {
@@ -2474,7 +2513,9 @@ function buildRehabilitationCareTips(
     );
   }
 
-  if (salinity > 35 || salinity < 12) {
+  if (ph === undefined || salinity === undefined || tempC === undefined || tideCm === undefined) {
+    tips.push('Collect station water readings to check for environmental stress.');
+  } else if (salinity > 35 || salinity < 12) {
     tips.push(
       `Salinity is currently ${salinity.toFixed(1)} ppt (outside ideal 15–35 ppt brackish zone): check tidal creek culverts to restore balanced saltwater/freshwater exchange.`
     );
@@ -2582,7 +2623,7 @@ function normalizeVisionPredictionJson(
   modelVersion: string,
   provider: 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5',
   latencyMs: number,
-  snapshot: RawSensorValues,
+  snapshot: RawSensorValues | undefined,
   thresholds: AlertThresholds,
   captureId: string
 ): {
@@ -2719,10 +2760,10 @@ function normalizeVisionPredictionJson(
       ? buildRehabilitationCareTips(
           mangroveStatus,
           '',
-          snapshot.ph,
-          snapshot.salinity_ppt,
-          snapshot.water_temp_c,
-          snapshot.water_level_cm
+          snapshot?.ph,
+          snapshot?.salinity_ppt,
+          snapshot?.water_temp_c,
+          snapshot?.water_level_cm
         )
       : [
           'Continue scheduled photo and ESP32 water telemetry monitoring for this Rhizophora plot.',
@@ -2743,7 +2784,8 @@ function normalizeVisionPredictionJson(
   const hydrologyCorrelation =
     typeof parsed.hydrology_correlation === 'string' && parsed.hydrology_correlation.trim()
       ? parsed.hydrology_correlation.trim()
-      : `Water reading at inspection: pH ${snapshot.ph.toFixed(2)} (safe ${thresholds.ph.min}–${thresholds.ph.max}), salinity ${snapshot.salinity_ppt.toFixed(1)} ppt (${thresholds.salinity_ppt.min}–${thresholds.salinity_ppt.max} ppt), ${snapshot.water_temp_c.toFixed(1)} °C, tide ${snapshot.water_level_cm.toFixed(1)} cm.`;
+      : !snapshot ? 'No water snapshot was available for this station.'
+        : `Water reading at inspection: pH ${snapshot.ph.toFixed(2)} (safe ${thresholds.ph.min}–${thresholds.ph.max}), salinity ${snapshot.salinity_ppt.toFixed(1)} ppt (${thresholds.salinity_ppt.min}–${thresholds.salinity_ppt.max} ppt), ${snapshot.water_temp_c.toFixed(1)} °C, tide ${snapshot.water_level_cm.toFixed(1)} cm.`;
 
   const assessment: AiAssessmentRecord = {
     capture_id: captureId,
@@ -2815,7 +2857,8 @@ export async function predictMangrovePhotoWithAi(
   store: ServerTelemetryStore,
   rawBody: unknown,
   env: Record<string, string | undefined>,
-  captureIdHint = `pred-${Date.now()}`
+  captureIdHint = `pred-${Date.now()}`,
+  stationId: StationId = STATION_ID
 ): Promise<PhotoPredictionResult> {
   if (!rawBody || typeof rawBody !== 'object') {
     return { ok: false, status: 400, error: 'Photo prediction payload must be JSON.' };
@@ -2828,27 +2871,19 @@ export async function predictMangrovePhotoWithAi(
 
   const notes = typeof b.notes === 'string' ? b.notes.trim().slice(0, 400) : '';
   const requestedProvider: AiProviderTarget =
-    b.provider === 'gemini-4-hydrogen' ||
+    b.provider === 'local' || b.provider === 'gemini-4-hydrogen' ||
     b.provider === 'gpt-astra' ||
     b.provider === 'claude-opus-5.5'
       ? b.provider
       : 'auto';
 
-  const latestReading = store.readings[store.readings.length - 1];
-  const snapshot: RawSensorValues = latestReading
-    ? { ...latestReading.calibrated }
-    : {
-        ph: 7.4,
-        ec_ms_cm: 36.2,
-        salinity_ppt: 22.8,
-        water_temp_c: 28.0,
-        water_level_cm: 68.0,
-      };
+  const latestReading = latestWaterReading(store.readings, stationId);
+  const snapshot = latestReading ? { ...latestReading.calibrated } : undefined;
 
   const capabilities = getAiCapabilities(env);
   const provider = resolveEffectiveProvider(requestedProvider, capabilities);
-  const providerMeta = capabilities.providers.find((p) => p.id === provider)!;
-  const imageBinary = resolveImageBase64ForVision(imgCheck.imageUrl);
+  const providerMeta = capabilities.providers.find((p) => p.id === provider);
+  const imageBinary = providerMeta?.configured ? resolveImageBase64ForVision(imgCheck.imageUrl) : null;
   const pixelMetrics = normalizePixelMetrics(b.pixelMetrics);
 
   const visionPrompt = [
@@ -2882,7 +2917,7 @@ export async function predictMangrovePhotoWithAi(
     .join('\n');
 
   let transientCapacityNote: string | null = null;
-  if (providerMeta.configured && imageBinary) {
+  if (provider !== 'local' && providerMeta?.configured && imageBinary) {
     const startedAt = Date.now();
     try {
       let rawModelText = '';
@@ -2939,48 +2974,23 @@ export async function predictMangrovePhotoWithAi(
         });
         rawModelText = response.text ?? '';
       } else if (provider === 'gpt-astra') {
-        const baseUrl = validateExternalBaseUrl(env.OPENAI_BASE_URL, 'https://api.openai.com/v1');
-        const res = await fetch(`${baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${env.OPENAI_API_KEY}`,
-          },
-          body: JSON.stringify({
-            model: providerMeta.model,
-            temperature: 0.15,
-            response_format: { type: 'json_object' },
-            messages: [
-              {
-                role: 'system',
-                content:
-                  'You classify Rhizophora apiculata mangrove photos for visible health indicators. Return strictly valid JSON.',
-              },
-              {
-                role: 'user',
-                content: [
-                  { type: 'text', text: visionPrompt },
-                  { type: 'image_url', image_url: { url: imageBinary.dataUrl } },
-                ],
-              },
-            ],
-          }),
-        });
-        if (!res.ok) {
-          if (requestedProvider === 'auto' && (res.status === 429 || res.status === 503)) {
-            transientCapacityNote = `${providerMeta.label} temporarily busy (HTTP ${res.status}) — classified via on-device RGB edge indicator analyzer.`;
+        const { status, text } = await requestOpenAiJson(
+          env, providerMeta.model,
+          'You classify Rhizophora apiculata mangrove photos for visible health indicators. Return strictly valid JSON.',
+          visionPrompt, imageBinary.dataUrl
+        );
+        if (text === null) {
+          if (requestedProvider === 'auto' && (status === 429 || status === 503)) {
+            transientCapacityNote = `OpenAI returned HTTP ${status}. Classified using the local photo analyzer.`;
           } else {
             return {
               ok: false,
               status: 502,
-              error: `GPT Astra vision API returned HTTP ${res.status}. Check your OPENAI_API_KEY configuration.`,
+              error: `OpenAI photo analysis returned HTTP ${status}. Check the API project key, model access, and usage limits.`,
             };
           }
         } else {
-          const json = (await res.json()) as {
-            choices?: Array<{ message?: { content?: string } }>;
-          };
-          rawModelText = json.choices?.[0]?.message?.content ?? '';
+          rawModelText = text;
         }
       } else {
         const baseUrl = validateExternalBaseUrl(
@@ -3109,13 +3119,6 @@ export async function predictMangrovePhotoWithAi(
     notes,
   });
   const modelVersion = 'rhizoguard-edge-rgb-v1';
-  const envKeyName =
-    provider === 'gemini-4-hydrogen'
-      ? 'GEMINI_API_KEY'
-      : provider === 'gpt-astra'
-        ? 'OPENAI_API_KEY'
-        : 'ANTHROPIC_API_KEY';
-
   const detections: DetectionBox[] = [
     {
       label: edge.detection_category.toLowerCase(),
@@ -3152,10 +3155,10 @@ export async function predictMangrovePhotoWithAi(
       ? buildRehabilitationCareTips(
           edge.mangrove_status,
           notes,
-          snapshot.ph,
-          snapshot.salinity_ppt,
-          snapshot.water_temp_c,
-          snapshot.water_level_cm
+          snapshot?.ph,
+          snapshot?.salinity_ppt,
+          snapshot?.water_temp_c,
+          snapshot?.water_level_cm
         )
       : [
           'Maintain routine monitoring and keep prop roots free of entangled debris.',
@@ -3168,13 +3171,12 @@ export async function predictMangrovePhotoWithAi(
     provider,
     model: modelVersion,
     latency_ms: 18,
-    integration_status: transientCapacityNote ? 'upstream_error' : 'server_key_required',
-    status_note:
-      transientCapacityNote ??
-      `Edge visual-indicator classifier (${modelVersion}) ran automatically. Add ${envKeyName} in Secrets for cloud multimodal ${providerMeta.label} vision inference.`,
+    integration_status: transientCapacityNote ? 'upstream_error' : provider === 'local' ? 'local' : 'server_key_required',
+    status_note: transientCapacityNote ?? 'Photo indicators were estimated by the built-in color and canopy classifier.',
     summary: edge.summary,
     visual_indicator_summary: edge.visual_indicators.join(' · '),
-    hydrology_correlation: `Live water telemetry: pH ${snapshot.ph.toFixed(2)}, salinity ${snapshot.salinity_ppt.toFixed(1)} ppt, temp ${snapshot.water_temp_c.toFixed(1)} °C, tide ${snapshot.water_level_cm.toFixed(1)} cm.`,
+    hydrology_correlation: !snapshot ? 'No water snapshot was available for this station.'
+      : `Live water telemetry: pH ${snapshot.ph.toFixed(2)}, salinity ${snapshot.salinity_ppt.toFixed(1)} ppt, temp ${snapshot.water_temp_c.toFixed(1)} °C, tide ${snapshot.water_level_cm.toFixed(1)} cm.`,
     urgency_level: edge.physical_damage_detected
       ? 'urgent'
       : edge.predicted_condition === 'UNHEALTHY'
@@ -3209,7 +3211,8 @@ export async function registerUploadedPlantCapture(
   rawBody: unknown,
   actorRole: UserRole,
   actorName: string,
-  env: Record<string, string | undefined>
+  env: Record<string, string | undefined>,
+  stationId: StationId = STATION_ID
 ): Promise<{
   ok: boolean;
   status: number;
@@ -3230,22 +3233,14 @@ export async function registerUploadedPlantCapture(
 
   const notes = typeof b.notes === 'string' ? b.notes.trim().slice(0, 400) : '';
   const provider: AiProviderTarget =
-    b.provider === 'gemini-4-hydrogen' ||
+    b.provider === 'local' || b.provider === 'gemini-4-hydrogen' ||
     b.provider === 'claude-opus-5.5' ||
     b.provider === 'gpt-astra'
       ? b.provider
       : 'auto';
 
-  const latestReading = store.readings[store.readings.length - 1];
-  const snapshot: RawSensorValues = latestReading
-    ? { ...latestReading.calibrated }
-    : {
-        ph: 7.4,
-        ec_ms_cm: 36.2,
-        salinity_ppt: 22.8,
-        water_temp_c: 28.0,
-        water_level_cm: 68.0,
-      };
+  const latestReading = latestWaterReading(store.readings, stationId);
+  const snapshot = latestReading ? { ...latestReading.calibrated } : undefined;
 
   const nowIso = new Date().toISOString();
   const captureId = `upl-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
@@ -3267,7 +3262,7 @@ export async function registerUploadedPlantCapture(
   let aiAnalysis: AiAnalysisResult | undefined;
 
   if (!hasExplicitOverride) {
-    const prediction = await predictMangrovePhotoWithAi(store, b, env, captureId);
+    const prediction = await predictMangrovePhotoWithAi(store, b, env, captureId, stationId);
     if (!prediction.ok || !prediction.predictedCondition || !prediction.mangroveStatus) {
       return {
         ok: false,
@@ -3349,10 +3344,10 @@ export async function registerUploadedPlantCapture(
           recommended_actions: buildRehabilitationCareTips(
             mangroveStatus,
             notes,
-            snapshot.ph,
-            snapshot.salinity_ppt,
-            snapshot.water_temp_c,
-            snapshot.water_level_cm
+            snapshot?.ph,
+            snapshot?.salinity_ppt,
+            snapshot?.water_temp_c,
+            snapshot?.water_level_cm
           ),
         };
       }
@@ -3381,9 +3376,9 @@ export async function registerUploadedPlantCapture(
     };
   }
 
-  const capture: VisionCapture = {
+  const capture = applyPersonScan({
     id: captureId,
-    station_id: STATION_ID,
+    station_id: stationId,
     timestamp: nowIso,
     event_type: hasExplicitOverride
       ? predictedCondition === 'HEALTHY'
@@ -3408,32 +3403,29 @@ export async function registerUploadedPlantCapture(
     uploaded_by_name: actorName,
     plant_condition: predictedCondition,
     upload_notes: notes || undefined,
-    ai_care_tips: predictedCondition === 'UNHEALTHY' ? aiAnalysis : undefined,
+    ai_care_tips: aiAnalysis,
     ai_assessment: aiAssessment,
-  };
+  }, parsePersonScan(b.personScan));
 
   store.captures = [capture, ...store.captures.slice(0, 59)];
 
   // Evaluate vision alerts (Human Presence = low-severity observation; Physical Damage = critical; foliage stress = warning)
   let newAlert: IncidentAlert | undefined;
-  const threatEval = evaluateVisionThreat({
-    mangrove_status: capture.mangrove_status,
-    confidence: capture.confidence,
-    human_detected: capture.human_detected,
-    physical_damage_detected: capture.physical_damage_detected,
-  });
+  const plantAlert = evaluateVisionThreat({ ...capture, human_detected: false });
+  const personConfidence = Math.max(0, ...capture.detections.filter(isPersonBox).map((box) => box.confidence));
+  const threatEval = plantAlert.shouldAlert ? plantAlert : evaluateVisionThreat({ ...capture, confidence: personConfidence || capture.confidence });
   if (
     threatEval.shouldAlert &&
     !shouldDebounceAlert(
       store.alerts,
-      { source: 'RPI5_VISION', title: threatEval.title },
+      { station_id: capture.station_id, source: 'RPI5_VISION', title: threatEval.title },
       capture.timestamp,
       10
     )
   ) {
     newAlert = {
       id: `vis-upl-${Date.now()}`,
-      station_id: STATION_ID,
+      station_id: stationId,
       timestamp: capture.timestamp,
       source: 'RPI5_VISION',
       severity: threatEval.severity,
@@ -3490,12 +3482,82 @@ export async function updateUploadedPlantCapture(
   }
 
   const b = rawBody as Record<string, unknown>;
+  const notes =
+    typeof b.notes === 'string'
+      ? b.notes.trim().slice(0, 400)
+      : target.upload_notes ?? target.verification_notes ?? '';
+  let aiAnalysis: AiAnalysisResult | undefined;
+
+  function finish(capture: VisionCapture) {
+    appendAuditLog(
+      store,
+      actorRole,
+      'EDIT_PLANT_PHOTO',
+      capture.id,
+      `${actorRole === 'ADMIN' ? 'Admin' : 'Ranger'} (${actorName}) updated photo ${capture.id} (${capture.plant_condition ?? 'Recorded'}, ${formatHealthStatusLabel(capture.mangrove_status)}).`,
+      actorName
+    );
+    store.lastSyncedAt = new Date().toISOString();
+    return { ok: true, status: 200, capture, aiAnalysis };
+  }
+
   if (b.imageDataUrl !== undefined || b.image_url !== undefined) {
-    const imgCheck = sanitizeUploadedImageSource(b.imageDataUrl ?? b.image_url);
-    if (!imgCheck.valid || !imgCheck.imageUrl) {
-      return { ok: false, status: 400, error: imgCheck.error };
+    const previousImage = target.image_url;
+    const prediction = await predictMangrovePhotoWithAi(store, { ...b, notes }, env, target.id, getStationId(target.station_id));
+    if (!prediction.ok || !prediction.imageUrl || !prediction.predictedCondition || !prediction.mangroveStatus) {
+      return { ok: false, status: prediction.status, error: prediction.error ?? 'Unable to analyze the replacement photo.' };
     }
-    target.image_url = imgCheck.imageUrl;
+
+    const currentIndex = store.captures.indexOf(target);
+    if (currentIndex < 0 || target.image_url !== previousImage) {
+      return { ok: false, status: 409, error: 'This photo changed while it was being analyzed. Reopen it and try again.' };
+    }
+
+    aiAnalysis = prediction.aiAnalysis;
+    const replacement = applyPersonScan({
+      ...target,
+      person_scan_model: undefined,
+      image_url: prediction.imageUrl,
+      plant_condition: prediction.predictedCondition,
+      mangrove_status: prediction.mangroveStatus,
+      confidence: prediction.confidence ?? target.confidence,
+      model_version: prediction.modelVersion,
+      discoloration_score: prediction.discolorationScore,
+      leaf_count: prediction.leafCount,
+      canopy_coverage_pct: prediction.canopyCoveragePct,
+      human_detected: Boolean(prediction.humanDetected),
+      physical_damage_detected: Boolean(prediction.physicalDamageDetected),
+      detections: prediction.detections ?? [],
+      upload_notes: notes || undefined,
+      verification_notes: notes || undefined,
+      verification_status: 'Unverified',
+      ai_assessment: prediction.assessment,
+      ai_care_tips: aiAnalysis,
+    }, parsePersonScan(b.personScan));
+    store.captures[currentIndex] = replacement;
+    return finish(replacement);
+  }
+
+  if (b.imageFingerprint !== undefined) {
+    const scan = parsePersonScan(b.personScan);
+    if (!scan) return { ok: false, status: 400, error: 'A completed person scan is required.' };
+    const fingerprint = crypto.createHash('sha256').update(target.image_url).digest('hex');
+    if (b.imageFingerprint !== fingerprint) {
+      return { ok: false, status: 409, error: 'The photo changed during the scan. Reopen it and try again.' };
+    }
+    const assessed = applyPersonScan(target, scan);
+    store.captures[store.captures.indexOf(target)] = assessed;
+    aiAnalysis = assessed.ai_care_tips;
+    return finish(assessed);
+  }
+
+  if (b.plantCondition !== 'HEALTHY' && b.plantCondition !== 'UNHEALTHY' && b.mangroveStatus === undefined) {
+    if (typeof b.notes === 'string') {
+      target.upload_notes = notes || undefined;
+      target.verification_notes = notes || undefined;
+    }
+    aiAnalysis = target.ai_care_tips;
+    return finish(target);
   }
 
   const nextCondition =
@@ -3521,11 +3583,6 @@ export async function updateUploadedPlantCapture(
     nextStatus = 'LEAF_DISCOLORATION';
   }
 
-  const notes =
-    typeof b.notes === 'string'
-      ? b.notes.trim().slice(0, 400)
-      : target.upload_notes ?? target.verification_notes ?? '';
-
   target.plant_condition = nextCondition;
   target.mangrove_status = nextStatus;
   target.physical_damage_detected = nextStatus === 'PHYSICAL_DAMAGE';
@@ -3535,8 +3592,9 @@ export async function updateUploadedPlantCapture(
     {
       label: nextCondition === 'HEALTHY' ? 'healthy_rhizophora_baseline' : nextStatus.toLowerCase(),
       confidence: target.confidence ?? 1.0,
-      bbox: target.detections[0]?.bbox ?? [70, 55, 570, 425],
+      bbox: target.detections.find((box) => !isPersonBox(box))?.bbox ?? [70, 55, 570, 425],
     },
+    ...target.detections.filter(isPersonBox),
   ];
   if (nextCondition === 'HEALTHY') {
     target.verification_status = 'Resolved';
@@ -3545,10 +3603,9 @@ export async function updateUploadedPlantCapture(
     target.verification_status = 'Unverified';
   }
 
-  let aiAnalysis: AiAnalysisResult | undefined;
   if (nextCondition === 'UNHEALTHY') {
     const provider: AiProviderTarget =
-      b.provider === 'gemini-4-hydrogen' ||
+      b.provider === 'local' || b.provider === 'gemini-4-hydrogen' ||
       b.provider === 'claude-opus-5.5' ||
       b.provider === 'gpt-astra'
         ? b.provider
@@ -3579,32 +3636,17 @@ export async function updateUploadedPlantCapture(
         recommended_actions: buildRehabilitationCareTips(
           nextStatus,
           notes,
-          snapshot.ph,
-          snapshot.salinity_ppt,
-          snapshot.water_temp_c,
-          snapshot.water_level_cm
+          snapshot?.ph,
+          snapshot?.salinity_ppt,
+          snapshot?.water_temp_c,
+          snapshot?.water_level_cm
         ),
       };
     }
     target.ai_care_tips = aiAnalysis;
   }
 
-  appendAuditLog(
-    store,
-    actorRole,
-    'EDIT_PLANT_PHOTO',
-    target.id,
-    `${actorRole === 'ADMIN' ? 'Admin' : 'Ranger'} (${actorName}) updated photo ${target.id} (${nextCondition}, ${formatHealthStatusLabel(nextStatus)}).`,
-    actorName
-  );
-  store.lastSyncedAt = new Date().toISOString();
-
-  return {
-    ok: true,
-    status: 200,
-    capture: target,
-    aiAnalysis,
-  };
+  return finish(target);
 }
 
 export function deleteUploadedPlantCapture(
@@ -3620,10 +3662,13 @@ export function deleteUploadedPlantCapture(
 } {
   const index = store.captures.findIndex((c) => c.id === captureId);
   if (index < 0) {
+    if (store.deletedCaptureIds.has(captureId)) {
+      return { ok: true, status: 200, deletedId: captureId };
+    }
     return { ok: false, status: 404, error: `Photo record ${captureId} not found.` };
   }
   const [removed] = store.captures.splice(index, 1);
-  // Remove linked unacknowledged alerts only if they belong to this removed manual/capture record
+  store.deletedCaptureIds.add(captureId);
   store.alerts = store.alerts.filter((a) => a.capture_id !== captureId);
   appendAuditLog(
     store,

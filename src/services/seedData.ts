@@ -1,3 +1,4 @@
+import { STATIONS } from '../utils/stations';
 import type {
   AuditLogEntry,
   CloudIntegrationConfig,
@@ -9,7 +10,7 @@ import type {
 } from '../types/telemetry.ts';
 import { applyCalibration, DEFAULT_CALIBRATION, roundTo } from '../utils/telemetryLogic.ts';
 
-export const STATION_ID = 'RHIZO-STN-01';
+export const STATION_ID = STATIONS[0].id;
 
 export const VISION_IMAGE_PATHS = {
   HEALTHY: '/src/assets/images/mangrove_healthy_canopy_1796843616248.jpg',

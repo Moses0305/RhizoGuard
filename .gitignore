@@ -2,6 +2,7 @@ node_modules/
 build/
 dist/
 coverage/
+/.rhizoguard/
 .DS_Store
 *.log
 .env*

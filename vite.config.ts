@@ -55,6 +55,15 @@ export default defineConfig(() => {
               handler: 'NetworkOnly',
             },
             {
+              urlPattern: ({ url, sameOrigin }) => sameOrigin && url.pathname.startsWith('/models/person/'),
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'rhizoguard-person-model',
+                expiration: { maxEntries: 8, maxAgeSeconds: 60 * 60 * 24 * 180 },
+                cacheableResponse: { statuses: [200] },
+              },
+            },
+            {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
               options: {
@@ -111,6 +120,17 @@ export default defineConfig(() => {
       },
     },
     server: {
+      fs: {
+        deny: [
+          '.env',
+          '.env.*',
+          '*.{crt,pem,key,p12,pfx,cer,der}',
+          '.npmrc',
+          '.yarnrc.yml',
+          '**/.git/**',
+          '**/.rhizoguard/**',
+        ],
+      },
       hmr: false,
       ws: false as const,
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
