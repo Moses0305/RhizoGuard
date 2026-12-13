@@ -1,6 +1,8 @@
 # RhizoGuard — AI-Assisted Mangrove Health & Coastal Telemetry Platform
 
 RhizoGuard is a production-ready Progressive Web App (PWA) built for local government units (LGUs), coastal resource managers, and environmental researchers monitoring ***Rhizophora apiculata*** mangrove restoration sites. It combines real-time estuarine hydrology telemetry (**ESP32 DevKit V1** over Wi-Fi or 4G LTE SIM7600) with edge computer-vision diagnostics (**Raspberry Pi 5 + Pi Camera Module 3**).
+[Download the hardware, AI, and software flowchart (PDF)](docs/RhizoGuard-Hardware-AI-Software-Flowchart.pdf)
+
 
 ---
 
