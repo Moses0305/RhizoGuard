@@ -68,6 +68,16 @@ test('Notify LGU uses the source station roster and reports each provider result
   assert.equal(capture.sensor_snapshot, undefined);
 
   const alert = store.alerts[0];
+  const damagePhoto = { imageDataUrl: VISION_IMAGE_PATHS.HEALTHY, plantCondition: 'UNHEALTHY', mangroveStatus: 'PHYSICAL_DAMAGE' };
+  const unknownPhotoStation = await request('/api/captures/upload', 'POST', { ...damagePhoto, stationId: 'RHIZO-STN-03' }, session.token);
+  assert.equal(unknownPhotoStation.status, 400);
+  const selectedPhotoStation = await request('/api/captures/upload', 'POST', { ...damagePhoto, stationId: 'RHIZO-STN-01' }, session.token);
+  assert.equal(selectedPhotoStation.status, 201);
+  const selected = await selectedPhotoStation.json();
+  assert.equal(selected.capture.station_id, 'RHIZO-STN-01');
+  assert.deepEqual(selected.capture.sensor_snapshot, store.readings.at(-1)?.calibrated);
+  assert.equal(selected.newAlert?.station_id, 'RHIZO-STN-01');
+  assert.equal(store.auth.users.find((user) => user.username === account.username)?.contacts?.stationId, 'RHIZO-STN-02');
   const notifyPath = '/api/telemetry/alerts/' + alert.id + '/notify';
   assert.equal((await request(notifyPath, 'POST')).status, 401);
   const response = await request(notifyPath, 'POST', { gmail: 'other@gmail.com', phone: '+639170000009' }, session.token);

@@ -85,7 +85,9 @@ export function assessWaterAtSighting(
 
   const conditions = metrics.map((metric) => {
     const sample = capture.sensor_snapshot?.[metric.key];
-    const measured = validValue(metric, sample) ? sample : null;
+    const nearest = history.at(-1);
+    const nearbyValue = nearest && nearest.hours >= -1 ? nearest.values[metric.key] : undefined;
+    const measured = validValue(metric, sample) ? sample : validValue(metric, nearbyValue) ? nearbyValue : null;
     const points = new Map<number, Point>();
     for (const reading of history) {
       const value = reading.values?.[metric.key];

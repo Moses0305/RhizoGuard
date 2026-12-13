@@ -266,6 +266,7 @@ test('claimInitialPasscode, env overrides, and authenticateRoleLogin enforce rol
     adminViaEnv: false,
     rangerViaEnv: false,
     hasAdminAccount: false,
+    rangerInviteRequired: false,
     accountCount: 0,
   });
 
@@ -311,7 +312,7 @@ test('claimInitialPasscode, env overrides, and authenticateRoleLogin enforce rol
   assert.equal(envPassAttempt.ok, true);
 });
 
-test('registerUserAccount, authenticateAccountLogin, and updateAccountRoleByAdmin enforce hierarchy and reject Viewer role', () => {
+test('registerUserAccount, authenticateAccountLogin, and updateAccountRoleByAdmin enforce hierarchy and support an assigned Viewer role', () => {
   const store = createInitialServerStore('2026-12-10T02:00:00Z');
   const emptyEnv = {};
   const contacts = { stationId: 'RHIZO-STN-01', gmail: 'demo.ranger@gmail.com', phone: '+639170000001' };
@@ -406,7 +407,7 @@ test('registerUserAccount, authenticateAccountLogin, and updateAccountRoleByAdmi
   assert.equal(promoteRanger.ok, true);
   assert.equal(promoteRanger.account?.role, 'ADMIN');
 
-  // Viewer accounts are completely disallowed
+  // Administrators can assign Viewer access after account enrollment.
   const blockedViewerReg = registerUserAccount(
     store,
     {
@@ -418,7 +419,11 @@ test('registerUserAccount, authenticateAccountLogin, and updateAccountRoleByAdmi
     emptyEnv
   );
   assert.equal(blockedViewerReg.ok, false);
-  assert.equal(blockedViewerReg.status, 400);
+  assert.equal(blockedViewerReg.status, 403);
+  const viewer = updateAccountRoleByAdmin(store, rangerReg.account!.id, { role: 'VIEWER' });
+  assert.equal(viewer.account?.role, 'VIEWER');
+  const session = authenticateAccountLogin(store, { username: 'ranger.cruz', password: 'RangerPassword#1' });
+  assert.equal(session.session?.role, 'VIEWER');
 });
 
 test('recordLogoutAudit records AUTH_LOGOUT with actor name, username, role, and UTC timestamp', () => {

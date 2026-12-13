@@ -240,8 +240,9 @@ export function evaluateVisionThreat(capture: {
   return {
     shouldAlert: false,
     severity: 'observation',
-    title: 'Healthy Canopy Visual Indicator',
-    description: `Routine check recorded healthy Rhizophora apiculata foliage (${pct}% confidence).`,
+    title: capture.mangrove_status === 'UNASSESSED' ? 'Plant condition unassessed' : 'Healthy Canopy Visual Indicator',
+    description: capture.mangrove_status === 'UNASSESSED' ? 'No plant condition result is available.' :
+      `Routine check recorded no detected visual stress (${pct}% confidence).`,
   };
 }
 
@@ -298,13 +299,14 @@ export function computeThesisMetrics(
   const criticalAlerts = alerts.filter((a) => a.severity === 'critical').length;
   const warningAlerts = alerts.filter((a) => a.severity === 'warning').length;
 
-  const allNotifications = alerts.flatMap((a) => a.notifications);
+  const allNotifications = alerts.flatMap((a) => a.notifications)
+    .filter((entry) => Number.isFinite(entry.latency_ms) && entry.latency_ms >= 0);
   const avgNotificationLatencyMs =
     allNotifications.length > 0
       ? Math.round(
           allNotifications.reduce((acc, n) => acc + n.latency_ms, 0) / allNotifications.length
         )
-      : 0;
+      : null;
 
   const confirmedThreats = captures.filter(
     (c) => c.verification_status === 'Confirmed Threat'
@@ -315,44 +317,41 @@ export function computeThesisMetrics(
   const resolvedCount = captures.filter((c) => c.verification_status === 'Resolved').length;
   const unverifiedCount = captures.filter((c) => c.verification_status === 'Unverified').length;
 
-  const evaluatedTotal = confirmedThreats + resolvedCount + falsePositives;
-  const aiPrecisionPercent =
+  const evaluatedTotal = confirmedThreats + falsePositives;
+  const reviewConfirmationPercent =
     evaluatedTotal > 0
-      ? roundTo(((confirmedThreats + resolvedCount) / evaluatedTotal) * 100, 1)
+      ? roundTo((confirmedThreats / evaluatedTotal) * 100, 1)
       : null;
 
-  // Sensor uptime: ratio of valid non-empty telemetry packets in window (baseline 48 intervals over 24h)
-  const expectedMinimum = 48;
   const validReadings = readings.filter(
     (r) =>
       Number.isFinite(r.calibrated.ph) &&
+      Number.isFinite(r.calibrated.ec_ms_cm) &&
       Number.isFinite(r.calibrated.salinity_ppt) &&
       Number.isFinite(r.calibrated.water_temp_c) &&
       Number.isFinite(r.calibrated.water_level_cm)
   ).length;
-  const sensorUptimePercent =
-    readings.length === 0
-      ? 0
-      : roundTo(Math.min(100, (validReadings / Math.max(expectedMinimum, readings.length)) * 100), 1);
+  const validReadingPercent = readings.length ? roundTo((validReadings / readings.length) * 100, 1) : null;
 
   return {
     totalAlerts,
     criticalAlerts,
     warningAlerts,
-    sensorUptimePercent,
+    validReadingPercent,
+    validReadings,
     avgNotificationLatencyMs,
     confirmedThreats,
     falsePositives,
     resolvedCount,
     unverifiedCount,
-    aiPrecisionPercent,
+    reviewConfirmationPercent,
   };
 }
 
 function escapeCsvCell(value: string | number | boolean | undefined | null): string {
   if (value === undefined || value === null) return '';
-  const str = String(value);
-  if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+  const str = typeof value === 'string' && /^[\s\uFEFF]*[=+@-]/u.test(value) ? "'" + value : String(value);
+  if (str.includes(',') || str.includes('"') || /[\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
   return str;
@@ -579,8 +578,10 @@ export function formatManilaDateTime(iso: string): {
 
 export function formatHealthStatusLabel(status: MangroveHealthStatus): string {
   switch (status) {
+    case 'UNASSESSED':
+      return 'Plant condition unassessed';
     case 'HEALTHY':
-      return 'Healthy Mangroves';
+      return 'No visible stress detected';
     case 'LEAF_DISCOLORATION':
       return 'Yellowing Leaves';
     case 'LEAF_LOSS':
@@ -596,15 +597,13 @@ export function formatHealthStatusLabel(status: MangroveHealthStatus): string {
 
 export function getCertaintyLabel(confidence: number): string {
   const pct = Math.round(confidence * 100);
-  if (pct >= 90) return `Very High Certainty (${pct}%)`;
-  if (pct >= 78) return `High Certainty (${pct}%)`;
-  return `Moderate Certainty (${pct}%)`;
+  return Number.isFinite(pct) && pct > 0 ? `Model score ${pct}%` : 'Model score unavailable';
 }
 
 export function getRecommendedAction(status: MangroveHealthStatus): string {
   switch (status) {
     case 'HUMAN_PRESENCE':
-      return 'Check shoreline near Station 01 for unauthorized entry or cutting.';
+      return 'Review the scene and record the activity observed. Escalate only when there is separate evidence of a threat.';
     case 'PHYSICAL_DAMAGE':
       return 'Inspect mangrove saplings and prop roots for snapped branches.';
     case 'LEAF_DISCOLORATION':
@@ -612,9 +611,11 @@ export function getRecommendedAction(status: MangroveHealthStatus): string {
     case 'LEAF_LOSS':
     case 'CANOPY_CHANGE':
       return 'Verify canopy foliage density during next low-tide patrol.';
+    case 'UNASSESSED':
+      return 'Review the photo in the field to assess visible plant condition.';
     case 'HEALTHY':
     default:
-      return 'Canopy looks lush and healthy. Continue routine monitoring.';
+      return 'Continue routine monitoring and compare future photos from the same viewpoint.';
   }
 }
 
@@ -669,6 +670,7 @@ export interface SanctuaryHealthSummary {
   subtext: string;
   primaryActionLabel: string;
   primaryActionTarget: 'alerts' | 'vision';
+  captureId?: string;
 }
 
 export function getSanctuaryHealthSummary(
@@ -697,13 +699,14 @@ export function getSanctuaryHealthSummary(
       subtext: openCritical.description,
       primaryActionLabel: openCritical.capture_id ? 'Inspect Camera Photo' : 'View Latest Alert',
       primaryActionTarget: openCritical.capture_id ? 'vision' : 'alerts',
+      captureId: openCritical.capture_id,
     };
   }
 
   if (latestReading) {
     const violations = evaluateSensorThresholds(latestReading.calibrated, thresholds);
     if (violations.length > 0) {
-      const first = violations[0];
+      const first = violations.find((violation) => violation.severity === 'critical') ?? violations[0];
       return {
         tone: first.severity === 'critical' ? 'critical' : 'attention',
         headline:
@@ -725,6 +728,7 @@ export function getSanctuaryHealthSummary(
       subtext: openWarning.description,
       primaryActionLabel: openWarning.capture_id ? 'Inspect Camera Photo' : 'View Latest Alert',
       primaryActionTarget: openWarning.capture_id ? 'vision' : 'alerts',
+      captureId: openWarning.capture_id,
     };
   }
 
@@ -736,12 +740,14 @@ export function getSanctuaryHealthSummary(
       subtext: openObservation.description,
       primaryActionLabel: openObservation.capture_id ? 'Inspect Camera Photo' : 'View Latest Alert',
       primaryActionTarget: openObservation.capture_id ? 'vision' : 'alerts',
+      captureId: openObservation.capture_id,
     };
   }
 
   if (
     latestCapture &&
     latestCapture.mangrove_status !== 'HEALTHY' &&
+    latestCapture.mangrove_status !== 'UNASSESSED' &&
     latestCapture.verification_status === 'Unverified'
   ) {
     return {
@@ -753,11 +759,18 @@ export function getSanctuaryHealthSummary(
     };
   }
 
+  if (!latestReading) return {
+    tone: 'attention',
+    headline: 'Waiting for station readings',
+    subtext: 'A water assessment will appear after the first station reading.',
+    primaryActionLabel: 'View sightings',
+    primaryActionTarget: 'vision',
+  };
+
   return {
     tone: 'healthy',
-    headline: 'Sanctuary Healthy — All Water & Tree Checks Normal',
-    subtext:
-      'Water acidity, saltiness, tide depth, and mangrove visual indicators are all within safe coastal levels.',
+    headline: 'Latest water readings within range',
+    subtext: 'The most recent pH, salinity, temperature, and tide depth are within the configured ranges.',
     primaryActionLabel: 'Inspect Camera Photo',
     primaryActionTarget: 'vision',
   };

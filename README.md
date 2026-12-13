@@ -1,7 +1,7 @@
 # RhizoGuard — AI-Assisted Mangrove Health & Coastal Telemetry Platform
 
-RhizoGuard is a production-ready Progressive Web App (PWA) built for local government units (LGUs), coastal resource managers, and environmental researchers monitoring ***Rhizophora apiculata*** mangrove restoration sites. It combines real-time estuarine hydrology telemetry (**ESP32 DevKit V1** over Wi-Fi or 4G LTE SIM7600) with edge computer-vision diagnostics (**Raspberry Pi 5 + Pi Camera Module 3**).
-[Download the hardware, AI, and software flowchart (PDF)](docs/RhizoGuard-Hardware-AI-Software-Flowchart.pdf)
+RhizoGuard is a Progressive Web App (PWA) for local government units (LGUs), coastal resource managers, and environmental researchers monitoring ***Rhizophora apiculata*** mangrove restoration sites. It combines real-time estuarine hydrology telemetry (**ESP32 DevKit V1** over Wi-Fi or 4G LTE SIM7600) with edge computer-vision diagnostics (**Raspberry Pi 5 + Pi Camera Module 3**).
+[Download the hardware, AI, and software flowchart (PDF)](docs/RhizoGuard-Hardware-AI-Software-Flowchart.pdf) · [Tawsan Mangrove Forest Ecopark field deployment and evaluation](docs/Field-Deployment-and-Evaluation.md)
 
 
 ---
@@ -25,7 +25,7 @@ RhizoGuard is a production-ready Progressive Web App (PWA) built for local gover
 3. **Alerts, LGU Notifications & Thesis Evaluation Log**
    - Automated chronological alert feed triggered by sensor threshold breaches and AI vision threats.
    - LGU Webhook / SMS / Email dispatch simulator and live webhook caller recording delivery status (`Sent`, `Delivered`, `Acknowledged`) and round-trip latency (`ms`).
-   - One-click **CSV Export** (telemetry logs, AI detections, and alerts) and **Printable LGU Incident & Thesis Evaluation Summary** calculating sensor uptime, mean notification latency, confirmed vs. false-positive counts, and verified AI precision.
+   - One-click **CSV Export** (telemetry logs, AI detections, and alerts) and **Printable LGU Incident & Thesis Evaluation Summary** showing received readings with complete values, mean dispatch response, and sighting review outcomes.
 
 4. **Hardware Simulator, Calibration & API Console**
    - Interactive sliders and quick-trigger scenario buttons (`Normal Tide`, `Acidic pH Drop`, `Salinity Spike`, `Healthy Canopy`, `Leaf Discoloration`, `Human Presence Detected`, `Broken Branch / Root Damage`).
@@ -53,7 +53,7 @@ npm run dev
 ```
 Open `http://localhost:3000` in your browser.
 
-The Node server saves staff accounts in `.rhizoguard/accounts.sqlite` in the project folder. Keep that directory when moving the project, and mount it on persistent storage when running the Node server in a container.
+The Node server saves accounts and the research archive under `.rhizoguard` by default. Mount a durable directory with `RHIZOGUARD_DATA_DIR` for a field deployment. The archive supports authenticated station and date filters, historical photo comparison, and review of archived evidence.
 
 
 ### Notify LGU by email and SMS
@@ -72,7 +72,7 @@ The alert log shows provider acceptance as **Sent** and tracks each channel sepa
 
 ### Built-in analysis
 
-In **Camera & Sightings**, RhizoGuard estimates visible mangrove health indicators from photo colors and canopy features. In **Device & Setup**, **Run Site Assessment** summarizes your telemetry and recorded sightings using built-in rules. Neither workflow requires an API key. Set `RHIZOGUARD_AI_MODE=local` in the server environment to disable outbound AI provider requests.
+In **Sightings**, RhizoGuard estimates visible mangrove health indicators from photo colors and canopy features. In **Devices & setup**, **Run Site Assessment** summarizes your telemetry and recorded sightings using built-in rules. Neither workflow requires an API key. Set `RHIZOGUARD_AI_MODE=local` in the server environment to disable outbound AI provider requests.
 
 **Sighting Review** compares water readings with the station's configured ranges. Choose the photo-time snapshot or the latest available station reading. The app projects one hour from the selected timestamp using a linear trend over up to three hours of readings at the same station. It withholds estimates when the reading history is sparse or stale.
 

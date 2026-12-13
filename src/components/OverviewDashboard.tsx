@@ -39,7 +39,6 @@ import type { DashboardViewMode } from '../services/dataService';
 import type {
   AlertThresholds,
   CalibrationConfig,
-  CloudIntegrationConfig,
   IncidentAlert,
   SensorReading,
   StationDeviceStatus,
@@ -58,16 +57,18 @@ import {
   roundTo,
 } from '../utils/telemetryLogic';
 import { VisionBoundingBoxOverlay } from './VisionBoundingBoxOverlay';
+import { getStationId, STATIONS, type StationId } from '../utils/stations';
 import { WaterConditionAssessment } from './WaterConditionAssessment';
 
 interface OverviewDashboardProps {
   readings: SensorReading[];
   captures?: VisionCapture[];
-  latestCapture: VisionCapture | undefined;
+  accountStationId?: string;
+  stationDevices: Record<string, StationDeviceStatus>;
+  simulation: boolean;
   alerts: IncidentAlert[];
   calibration: CalibrationConfig;
   thresholds: AlertThresholds;
-  cloudConfig: CloudIntegrationConfig;
   deviceStatus: StationDeviceStatus;
   sseConnected?: boolean;
   viewMode: DashboardViewMode;
@@ -142,11 +143,12 @@ function SensorRange({ value, domain, threshold }: {
 export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   readings,
   captures = [],
-  latestCapture,
+  accountStationId,
+  stationDevices,
+  simulation,
   alerts,
   calibration,
   thresholds,
-  cloudConfig,
   deviceStatus,
   sseConnected = false,
   viewMode,
@@ -166,21 +168,43 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   const [showBoundingBoxes, setShowBoundingBoxes] = useState(true);
 
   const isEngineer = viewMode === 'engineer';
-  const latest = readings[readings.length - 1];
-  const latestStationId = latest?.station_id;
-  const previous = readings.slice(0, -1).findLast((reading) => reading.station_id === latestStationId) ?? latest;
+  const [stationOverride, setStationOverride] = useState<StationId>();
+  const latestStationId = stationOverride ?? getStationId(accountStationId) ?? STATIONS[0].id;
+  const stationReadings = useMemo(() => readings.filter((reading) =>
+    reading.station_id === latestStationId && Number.isFinite(Date.parse(reading.timestamp))
+  ).sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)), [readings, latestStationId]);
+  const latest = stationReadings.at(-1);
+  const previous = stationReadings.at(-2) ?? latest;
+  const stationSightings = captures.filter((capture) => capture.station_id === latestStationId)
+    .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+  const latestCapture = stationSightings[0];
+  const stationAlerts = alerts.filter((alert) => alert.station_id === latestStationId)
+    .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
   const displayedPhoto = latestCapture;
+  const selectedDevice = stationDevices[latestStationId] ??
+    (simulation && deviceStatus.device_id === latestStationId ? deviceStatus : undefined);
+
+  const stationPicker = (
+    <label className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+      Monitoring station
+      <select className="secondary-action px-3 text-sm" value={latestStationId}
+        onChange={(event) => setStationOverride(getStationId(event.target.value))}>
+        {STATIONS.map((station) => <option value={station.id} key={station.id}>{station.label}</option>)}
+      </select>
+    </label>
+  );
 
   const chartData = useMemo(() => {
-    return readings.filter((reading) => reading.station_id === latestStationId).slice(-48).map((r) => ({
-      time: formatManilaTime(r.timestamp),
+    const end = latest ? Date.parse(latest.timestamp) : 0;
+    return stationReadings.filter((reading) => Date.parse(reading.timestamp) >= end - 86_400_000).map((r) => ({
+      timestamp: Date.parse(r.timestamp),
       fullTime: formatFullTimestamp(r.timestamp),
       ph: r.calibrated.ph,
       salinity_ppt: r.calibrated.salinity_ppt,
       water_temp_c: r.calibrated.water_temp_c,
       water_level_cm: r.calibrated.water_level_cm,
     }));
-  }, [readings, latestStationId]);
+  }, [latest, stationReadings]);
 
   const toggleChartMetric = (key: ChartMetricKey) => {
     setSelectedChartMetrics((prev) => {
@@ -197,9 +221,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     });
   };
 
-  if (!latest) {
+  if (!latest || !previous) {
     return (
-      <div className="rounded-2xl estuarine-glass p-10 text-center">
+      <div className="space-y-4 rounded-2xl estuarine-glass p-5 sm:p-10">
+        {stationPicker}
         <p className="text-base font-semibold text-slate-900 dark:text-slate-100">
           No station readings received yet
         </p>
@@ -208,6 +233,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             ? 'Run a test check in Device & Setup or connect your coastal station.'
             : 'Waiting for coastal telemetry updates from Tawsan Mangrove Forest Ecopark.'}
         </p>
+        {userRole !== 'VIEWER' && <button type="button" className="primary-action px-3 text-sm" onClick={onAddSighting}>Add sighting</button>}
         {userRole === 'ADMIN' && (
           <button
             type="button"
@@ -221,13 +247,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     );
   }
 
-  const deviceOnline = deviceStatus.status === 'ONLINE';
+  const deviceOnline = selectedDevice?.status === 'ONLINE';
   const healthSummary = getSanctuaryHealthSummary(
     latest,
     latestCapture,
-    alerts,
+    stationAlerts,
     thresholds,
-    deviceOnline
+    selectedDevice ? deviceOnline : undefined
   );
   const phStatus = getPlainMetricStatus('ph', latest.calibrated.ph, thresholds);
   const salStatus = getPlainMetricStatus('salinity_ppt', latest.calibrated.salinity_ppt, thresholds);
@@ -241,8 +267,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
   const thresholdMeta = METRIC_META[primaryThresholdMetric];
   const activeThreshold = thresholds[thresholdMeta.thresholdKey];
-  const liveStation = deviceOnline && cloudConfig.mode === 'LIVE_CLOUD';
-  const showLiveDot = deviceOnline && (liveStation || sseConnected);
+  const liveStation = deviceOnline && !simulation;
+  const showLiveDot = liveStation && sseConnected;
   const [healthHeadline, ...healthDetails] = healthSummary.headline.split(' — ');
   const healthDetail = healthDetails.join(' — ');
 
@@ -254,14 +280,18 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 border border-emerald-300/70 dark:border-emerald-400/30';
 
   const isRanger = userRole === 'PERSONNEL';
-  const activeAlerts = alerts.filter((alert) => !alert.acknowledged);
+  const activeAlerts = stationAlerts.filter((alert) => !alert.acknowledged);
   const criticalAlerts = activeAlerts.filter((alert) => alert.severity === 'critical');
   const priorityAlert = criticalAlerts[0] ?? activeAlerts.find((alert) => alert.severity === 'warning') ?? activeAlerts[0];
-  const pendingSightings = captures.filter((capture) => capture.verification_status === 'Unverified').length;
+  const pendingSightings = stationSightings.filter((capture) => capture.verification_status === 'Unverified').length;
 
   const handleHeroAction = () => {
-    if (healthSummary.primaryActionTarget === 'vision' && latestCapture) {
-      onInspectCapture(latestCapture);
+    const linkedCapture = healthSummary.captureId
+      ? stationSightings.find((capture) => capture.id === healthSummary.captureId) : latestCapture;
+    if (healthSummary.primaryActionTarget === 'vision' && linkedCapture) {
+      onInspectCapture(linkedCapture);
+    } else if (healthSummary.captureId) {
+      onNavigateToAlerts();
     } else if (healthSummary.primaryActionTarget === 'vision') {
       onNavigateToVision();
     } else {
@@ -314,10 +344,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {stationPicker}
           {!isRanger && <p className="flex items-center gap-1.5 text-xs text-[var(--muted)]"><Clock3 className="h-4 w-4" /> Latest reading {formatFullTimestamp(latest.timestamp)} PHT</p>}
           {isEngineer ? (
             <button type="button" className="secondary-action px-3 text-sm font-semibold" onClick={onNavigateToSimulator}>Device setup</button>
-          ) : (
+          ) : userRole !== 'VIEWER' && (
             <button type="button" className="primary-action px-3 text-sm font-semibold" onClick={onAddSighting}><Camera className="h-4 w-4" /> Add sighting</button>
           )}
         </div>
@@ -358,21 +389,22 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
                 <span className="status-tag inline-flex items-center gap-1.5 rounded-full px-3 py-1.5">
                   <Radio className="h-3.5 w-3.5" />
-                  {cloudConfig.mode === 'LIVE_CLOUD' ? 'Live gateway' : 'Simulation mode'}
+                  {simulation ? 'Simulation mode' : 'Field monitoring'}
                 </span>
-                <span className="status-tag inline-flex items-center gap-2 rounded-full px-3 py-1.5" data-tone={deviceOnline ? undefined : 'offline'}>
+                <span className="status-tag inline-flex items-center gap-2 rounded-full px-3 py-1.5" data-tone={selectedDevice && !deviceOnline ? 'offline' : undefined}>
                   {showLiveDot ? <span aria-hidden="true" className="live-dot" /> : deviceOnline ? <CheckCircle2 className="h-3.5 w-3.5" /> : <ShieldAlert className="h-3.5 w-3.5" />}
-                  {deviceOnline ? 'Station online' : 'Station offline'}
+                  {selectedDevice ? (deviceOnline ? 'Station online' : 'Station offline') : 'Awaiting gateway status'}
                   {isEngineer && <span className="font-mono">{latest.station_id}</span>}
                 </span>
                 {isEngineer && (
                   <span className="status-tag rounded-full px-3 py-1.5">
-                    Last heartbeat {formatManilaTime(deviceStatus.last_heartbeat_at)} PHT
+                    Last heartbeat {selectedDevice ? `${formatManilaTime(selectedDevice.last_heartbeat_at)} PHT` : 'unavailable'}
                   </span>
                 )}
                 <span className="status-tag inline-flex items-center gap-1.5 rounded-full px-3 py-1.5">
                   {latest.power.solar_charging ? <BatteryCharging className="h-4 w-4" /> : <BatteryMedium className="h-4 w-4" />}
-                  Battery {latest.power.battery_percent}%{isEngineer && ` · ${latest.power.battery_voltage.toFixed(2)} V`}
+                  {latest.power.measured === false ? 'Battery reading unavailable' :
+                    `Battery ${latest.power.battery_percent}%${isEngineer ? ` · ${latest.power.battery_voltage.toFixed(2)} V` : ''}`}
                 </span>
                 {isEngineer && (
                   <span className="status-tag inline-flex items-center gap-1.5 rounded-full px-3 py-1.5">
@@ -397,9 +429,9 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           <h2 id="recent-sightings" className="section-heading">Recent field sightings</h2>
           <button type="button" className="secondary-action px-3 text-xs font-semibold" onClick={onNavigateToVision}>All sightings <ArrowRight className="h-4 w-4" /></button>
         </div>
-        {captures.length ? (
+        {stationSightings.length ? (
           <ul className="divide-y divide-[var(--line)]">
-            {captures.slice(0, 3).map((capture) => (
+            {stationSightings.slice(0, 3).map((capture) => (
               <li key={capture.id}>
                 <button type="button" className="field-activity-row flex min-h-12 w-full flex-wrap items-center justify-between gap-x-4 gap-y-1 rounded-md px-2 py-2 text-left" onClick={() => onInspectCapture(capture)}>
                   <span className="font-semibold text-sm">{formatHealthStatusLabel(capture.mangrove_status)}</span>
@@ -460,7 +492,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           <div className="mt-5 pt-3 border-t border-slate-100 dark:border-teal-400/10">
             <SensorRange value={latest.calibrated.ph} domain={[0, 14]} threshold={thresholds.ph} />
             <div className="mt-2 flex flex-wrap gap-x-1 items-center justify-between text-[11px] text-[var(--muted)]">
-              <span>Healthy Zone ({thresholds.ph.min}–{thresholds.ph.max})</span>
+              <span>Configured range ({thresholds.ph.min}–{thresholds.ph.max})</span>
               {!isEngineer && (
                 <span className="inline-flex items-center gap-0.5 font-mono">
                   {phDelta >= 0 ? <TrendingUp className="h-3 w-3 text-emerald-500" /> : <TrendingDown className="h-3 w-3 text-cyan-500" />}
@@ -519,7 +551,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           <div className="mt-5 pt-3 border-t border-slate-100 dark:border-teal-400/10">
             <SensorRange value={latest.calibrated.salinity_ppt} domain={[0, 45]} threshold={thresholds.salinity_ppt} />
             <div className="mt-2 text-[11px] text-[var(--muted)]">
-              Healthy zone ({thresholds.salinity_ppt.min}–{thresholds.salinity_ppt.max} ppt)
+              Configured range ({thresholds.salinity_ppt.min}–{thresholds.salinity_ppt.max} ppt)
             </div>
           </div>
         </article>
@@ -635,7 +667,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       </section>
 
       <WaterConditionAssessment stationId={latest.station_id} readings={readings}
-        thresholds={thresholds} simulation={cloudConfig.mode !== 'LIVE_CLOUD'} showConductivity={isEngineer} />
+        thresholds={thresholds} simulation={simulation} showConductivity={isEngineer} />
 
       {/* Water trends and latest field evidence */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
@@ -647,7 +679,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 {isEngineer ? '24-Hour Hydrology & Sensor Telemetry' : '24-Hour Water & Tide Trends'}
               </h3>
               <p className="mt-1 text-xs leading-relaxed text-[var(--muted)]">
-                Axis: {thresholdMeta.engineerLabel} · Healthy range {activeThreshold.min}–{activeThreshold.max} {thresholdMeta.unit}
+                Axis: {thresholdMeta.engineerLabel} · Configured range {activeThreshold.min}–{activeThreshold.max} {thresholdMeta.unit}
                 {isEngineer && activeThreshold.source ? ` · ${activeThreshold.source}` : ''}
                 {selectedChartMetrics.length > 1 && ' · Each series uses its own scale'}
               </p>
@@ -677,7 +709,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   ))}
                 </defs>
                 <CartesianGrid yAxisId={primaryThresholdMetric} vertical={false} stroke="var(--chart-grid)" />
-                <XAxis dataKey="time" tick={{ fontSize: 11, fill: 'var(--muted)' }} minTickGap={36} tickMargin={8} axisLine={false} tickLine={false} />
+                <XAxis dataKey="timestamp" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(time) => formatManilaTime(new Date(time).toISOString())} tick={{ fontSize: 11, fill: 'var(--muted)' }} minTickGap={36} tickMargin={8} axisLine={false} tickLine={false} />
                 {selectedChartMetrics.map((key) => (
                   <YAxis key={key} yAxisId={key} hide={key !== primaryThresholdMetric} width={35} tickCount={5}
                     tick={{ fontSize: 11, fill: 'var(--muted)' }} axisLine={false} tickLine={false} />
@@ -774,22 +806,19 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   <div className="flex items-center justify-between gap-2">
                     <span
                       className={`inline-flex items-center gap-1.5 text-sm font-bold ${
-                        displayedPhoto.human_detected ||
                         displayedPhoto.physical_damage_detected ||
-                        displayedPhoto.mangrove_status === 'HUMAN_PRESENCE' ||
                         displayedPhoto.mangrove_status === 'PHYSICAL_DAMAGE'
                           ? 'text-rose-600 dark:text-rose-400'
                           : displayedPhoto.mangrove_status === 'HEALTHY'
                             ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-amber-600 dark:text-amber-400'
+                            : ['HUMAN_PRESENCE', 'UNASSESSED'].includes(displayedPhoto.mangrove_status)
+                              ? 'text-[var(--muted)]' : 'text-amber-600 dark:text-amber-400'
                       }`}
                     >
                       {formatHealthStatusLabel(displayedPhoto.mangrove_status)}
                     </span>
                     <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                      {isEngineer
-                        ? `${Math.round(displayedPhoto.confidence * 100)}% AI conf.`
-                        : getCertaintyLabel(displayedPhoto.confidence)}
+                      {getCertaintyLabel(displayedPhoto.confidence)}
                     </span>
                   </div>
 

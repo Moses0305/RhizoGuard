@@ -1,5 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import type { AlertDeliveryChannel } from '../utils/alertMessage';
+import { RecordDateFilter } from './RecordDateFilter';
+import { inStationDateRange } from '../utils/recordDates';
 import { DashboardDialog } from './DashboardDialog';
 import { notificationSummary, prioritizeAlerts, recommendedAlertAction } from '../utils/alertPresentation';
 import {
@@ -69,6 +71,8 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
   onNotifyToast,
 }) => {
   const [severityFilter, setSeverityFilter] = useState<'ALL' | 'critical' | 'warning' | 'observation'>('ALL');
+  const [from, setFrom] = useState('');
+  const [through, setThrough] = useState('');
   const [auditTab, setAuditTab] = useState<'ALL' | 'AUTH' | 'OPS'>('ALL');
 
   const isAdmin = userRole === 'ADMIN';
@@ -94,9 +98,9 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
   );
 
   const filteredAlerts = useMemo(() => {
-    if (severityFilter === 'ALL') return alerts;
-    return alerts.filter((a) => a.severity === severityFilter);
-  }, [alerts, severityFilter]);
+    return alerts.filter((alert) => (severityFilter === 'ALL' || alert.severity === severityFilter) &&
+      inStationDateRange(alert.timestamp, from, through));
+  }, [alerts, severityFilter, from, through]);
 
   const reportReadings = useMemo(() => [...readings].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)), [readings]);
   const reportStart = reportReadings[0];
@@ -188,25 +192,25 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
 
           <div className="rounded-2xl estuarine-glass p-4">
             <span className="text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Sensor Uptime
+              Readings with complete values
             </span>
             <p className="mt-1.5 text-2xl font-bold font-mono text-emerald-600 dark:text-emerald-400">
-              {thesisMetrics.sensorUptimePercent.toFixed(1)}%
+              {thesisMetrics.validReadingPercent === null ? 'No readings' : `${thesisMetrics.validReadingPercent.toFixed(1)}%`}
             </p>
             <p className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              {readings.length} valid packets
+              {thesisMetrics.validReadings} of {readings.length} received
             </p>
           </div>
 
           <div className="rounded-2xl estuarine-glass p-4">
             <span className="text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Avg LGU Latency
+              Mean dispatch response
             </span>
             <p className="mt-1.5 text-2xl font-bold font-mono text-cyan-600 dark:text-cyan-400">
-              {thesisMetrics.avgNotificationLatencyMs} ms
+              {thesisMetrics.avgNotificationLatencyMs === null ? 'No attempts' : `${thesisMetrics.avgNotificationLatencyMs === null ? 'No attempts' : `${thesisMetrics.avgNotificationLatencyMs} ms`}`}
             </p>
             <p className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              {(thesisMetrics.avgNotificationLatencyMs / 1000).toFixed(2)} s mean dispatch
+              Includes failed provider attempts
             </p>
           </div>
 
@@ -236,15 +240,15 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
 
           <div className="rounded-2xl estuarine-glass p-4">
             <span className="text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              AI Precision
+              Confirmed share of decided reviews
             </span>
             <p className="mt-1.5 text-2xl font-bold font-mono text-slate-900 dark:text-white">
-              {thesisMetrics.aiPrecisionPercent !== null
-                ? `${thesisMetrics.aiPrecisionPercent.toFixed(1)}%`
+              {thesisMetrics.reviewConfirmationPercent !== null
+                ? `${thesisMetrics.reviewConfirmationPercent.toFixed(1)}%`
                 : 'N/A'}
             </p>
             <p className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              Verified ground-truth
+              Confirmed or dismissed sightings
             </p>
           </div>
         </section>
@@ -270,7 +274,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                 Confirmed by LGU Rangers
               </span>
               <p className="mt-1 text-2xl font-bold font-mono text-emerald-600 dark:text-emerald-400">
-                {thesisMetrics.confirmedThreats + thesisMetrics.resolvedCount}
+                {thesisMetrics.confirmedThreats}
               </p>
             </div>
             <CheckCircle2 className="h-7 w-7 text-emerald-500/80" />
@@ -315,6 +319,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
             </button>
           ))}
         </div>
+        <RecordDateFilter from={from} through={through} onFrom={setFrom} onThrough={setThrough} />
         {!canReview && (
           <span className="text-xs font-medium text-amber-700 dark:text-amber-300">
             Ranger or Admin access required to acknowledge alerts.
@@ -420,7 +425,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                             Delivery: <strong className="text-emerald-600 dark:text-emerald-400">{latestNotif.status}</strong>
                           </span>
                           <span className="font-mono">
-                            Latency: <strong>{latestNotif.latency_ms} ms</strong> ({(latestNotif.latency_ms / 1000).toFixed(2)}s)
+                            Dispatch response <strong>{latestNotif.latency_ms} ms</strong> ({(latestNotif.latency_ms / 1000).toFixed(2)}s)
                           </span>
                           {latestNotif.status !== 'Acknowledged' && latestNotif.status !== 'Failed' && canReview && (
                             <button
@@ -627,7 +632,7 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                 <div><dt className="text-xs text-slate-600">Open alerts</dt><dd className="font-semibold">{openAlertCount}</dd></div>
                 <div><dt className="text-xs text-slate-600">Human activity sightings</dt><dd className="font-semibold">{humanSightings}</dd></div>
                 <div><dt className="text-xs text-slate-600">Physical damage sightings</dt><dd className="font-semibold">{damageSightings}</dd></div>
-                <div><dt className="text-xs text-slate-600">Gateway status</dt><dd className="font-semibold">{deviceStatus.status === 'ONLINE' ? 'Online' : 'Offline'}</dd></div>
+                <div><dt className="text-xs text-slate-600">Gateway status · {deviceStatus.device_id}</dt><dd className="font-semibold">{deviceStatus.status === 'ONLINE' ? 'Online' : 'Offline'}</dd></div>
               </dl>
               {reportEnd && (
                 <div className="text-xs">
@@ -662,19 +667,19 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                 </p>
               </div>
               <div className="rounded-xl border border-slate-200 p-4">
-                <span className="text-xs font-medium text-slate-500">Telemetry Sensor Uptime</span>
+                <span className="text-xs font-medium text-slate-500">Readings with complete values</span>
                 <p className="text-2xl font-bold font-mono text-emerald-700 mt-1">
-                  {thesisMetrics.sensorUptimePercent.toFixed(1)}%
+                  {thesisMetrics.validReadingPercent === null ? 'No readings' : `${thesisMetrics.validReadingPercent.toFixed(1)}%`}
                 </p>
               </div>
               <div className="rounded-xl border border-slate-200 p-4">
-                <span className="text-xs font-medium text-slate-500">Mean Notification Latency</span>
+                <span className="text-xs font-medium text-slate-500">Mean dispatch response</span>
                 <p className="text-2xl font-bold font-mono text-cyan-700 mt-1">
                   {thesisMetrics.avgNotificationLatencyMs} ms
                 </p>
               </div>
               <div className="rounded-xl border border-slate-200 p-4">
-                <span className="text-xs font-medium text-slate-500">Confirmed Threats (+Resolved)</span>
+                <span className="text-xs font-medium text-slate-500">Confirmed threats</span>
                 <p className="text-2xl font-bold font-mono text-rose-700 mt-1">
                   {thesisMetrics.confirmedThreats + thesisMetrics.resolvedCount}
                 </p>
@@ -686,10 +691,10 @@ export const AlertsLogView: React.FC<AlertsLogViewProps> = ({
                 </p>
               </div>
               <div className="rounded-xl border border-slate-200 p-4">
-                <span className="text-xs font-medium text-slate-500">Verified AI Precision</span>
+                <span className="text-xs font-medium text-slate-500">Confirmed share of decided reviews</span>
                 <p className="text-2xl font-bold font-mono text-slate-900 mt-1">
-                  {thesisMetrics.aiPrecisionPercent !== null
-                    ? `${thesisMetrics.aiPrecisionPercent.toFixed(1)}%`
+                  {thesisMetrics.reviewConfirmationPercent !== null
+                    ? `${thesisMetrics.reviewConfirmationPercent.toFixed(1)}%`
                     : 'Pending Review'}
                 </p>
               </div>

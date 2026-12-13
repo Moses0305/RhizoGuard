@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   Bell,
   Camera,
   CircleCheck,
@@ -27,6 +28,7 @@ import { NotificationContactsDialog } from './components/NotificationContactsDia
 import { OverviewDashboard } from './components/OverviewDashboard';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ToastContainer } from './components/ToastContainer';
+import { ResearchArchiveView } from './components/ResearchArchiveView';
 import { VisionMonitorView } from './components/VisionMonitorView';
 import {
   type DashboardViewMode,
@@ -54,6 +56,7 @@ import {
   acknowledgeAlertOnServer,
   deletePlantCapture,
   fetchTelemetryState,
+  fetchSightingEvidence,
   logoutSession,
   notifyAlertContacts,
   saveThresholdsToServer,
@@ -98,6 +101,7 @@ function getNavItemsForRole(role: UserRole): RoleNavItem[] {
     { id: 'overview', label: 'Overview', mobileLabel: 'Overview', icon: Sprout },
     { id: 'vision', label: 'Sightings', mobileLabel: 'Sightings', icon: Camera },
     { id: 'alerts', label: role === 'PERSONNEL' ? 'Patrol alerts' : 'Alerts', mobileLabel: 'Alerts', icon: Bell },
+    { id: 'archive', label: 'Research archive', mobileLabel: 'Archive', icon: Archive },
   ];
   return role === 'ADMIN'
     ? [...monitoring, { id: 'console', label: 'Devices & setup', mobileLabel: 'Devices', icon: Sliders }]
@@ -116,7 +120,7 @@ function getRoleMeta(role: UserRole): {
     };
   }
   return {
-    badgeLabel: 'Ranger',
+    badgeLabel: role === 'VIEWER' ? 'Viewer' : 'Ranger',
     badgeClass: 'bg-teal-500/15 text-teal-800 dark:text-teal-200 border-teal-500/30',
   };
 }
@@ -148,9 +152,13 @@ export default function App() {
   const [uploadRequested, setUploadRequested] = useState(false);
   const [staffRequested, setStaffRequested] = useState(false);
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
+  const pendingAdminSync = useRef(false);
+  const [fieldMode, setFieldMode] = useState(false);
+  const [stationDevices, setStationDevices] = useState<Record<string, StationDeviceStatus>>({});
   const [sseConnected, setSseConnected] = useState(false);
 
   const userRole: UserRole = session?.role ?? 'PERSONNEL';
+  const isSimulation = !fieldMode && cloudConfig.mode === 'SIMULATION';
   const effectiveViewMode: DashboardViewMode = userRole === 'ADMIN' ? viewMode : 'field';
   const visibleNavItems = useMemo(() => getNavItemsForRole(userRole), [userRole]);
   const roleMeta = useMemo(() => getRoleMeta(userRole), [userRole]);
@@ -206,6 +214,10 @@ export default function App() {
       setAuditLogs(data.auditLogs);
       persistAuditLogs(data.auditLogs);
     }
+    if (data.stationDevices) setStationDevices(data.stationDevices);
+    setFieldMode(Boolean(data.fieldMode));
+    if (data.thresholds) setThresholds(data.thresholds);
+    if (data.calibration) setCalibration(data.calibration);
     if (data.deviceStatus) {
       setDeviceStatus(data.deviceStatus);
       persistDeviceStatus(data.deviceStatus);
@@ -214,7 +226,8 @@ export default function App() {
 
   // Keep server-side AI & MCP store synchronized when Admin session is active
   useEffect(() => {
-    if (session?.role !== 'ADMIN') return;
+    if (session?.role !== 'ADMIN' || !pendingAdminSync.current) return;
+    pendingAdminSync.current = false;
     void syncTelemetryToServer({
       readings,
       captures,
@@ -229,7 +242,12 @@ export default function App() {
   // Live Server-Sent Events (SSE) subscription when authenticated + 20s serverless poll fallback
   useEffect(() => {
     if (!session) return;
+    void pullServerState();
     const unsubscribe = subscribeTelemetryStream((evt) => {
+      if (evt === 'disconnected') {
+        setSseConnected(false);
+        return;
+      }
       if (evt === 'connected') {
         setSseConnected(true);
         return;
@@ -239,6 +257,9 @@ export default function App() {
         evt === 'telemetry_ingested' ||
         evt === 'device_heartbeat' ||
         evt === 'device_offline' ||
+        evt === 'capture_registered' ||
+        evt === 'assessment_recorded' ||
+        evt === 'detection_recorded' ||
         evt === 'capture_uploaded' ||
         evt === 'capture_updated' ||
         evt === 'capture_deleted' ||
@@ -281,6 +302,7 @@ export default function App() {
 
   const handleAuthenticated = useCallback(
     (nextSession: AuthSessionInfo) => {
+      pendingAdminSync.current = false;
       setAuthToken(nextSession.token);
       setSession(nextSession);
       setSelectedCapture(null);
@@ -289,7 +311,13 @@ export default function App() {
       setPrintSummaryOpen(false);
       setUploadRequested(false);
       setActiveTab(nextSession.landingTab);
-      void pullServerState();
+      const sightingId = new URLSearchParams(window.location.search).get('sighting');
+      if (sightingId) {
+        void fetchSightingEvidence(sightingId).then((capture) => {
+          if (capture) { setSelectedCapture(capture); setActiveTab('vision'); }
+          else addToast('warning', 'Sighting unavailable', 'This sighting may have been removed.');
+        }).catch(() => addToast('warning', 'Sighting unavailable', 'The evidence could not be loaded.'));
+      }
       addToast(
         'success',
         `Signed in as ${getRoleMeta(nextSession.role).badgeLabel}`,
@@ -298,7 +326,7 @@ export default function App() {
           : `Welcome, ${nextSession.displayName}.`
       );
     },
-    [addToast, pullServerState]
+    [addToast]
   );
 
   const handleSignOut = useCallback(() => {
@@ -396,6 +424,7 @@ export default function App() {
 
   const appendAudit = useCallback(
     (action: string, target: string, details: string) => {
+      if (userRole === 'ADMIN') pendingAdminSync.current = true;
       const entry: AuditLogEntry = {
         id: `aud-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
         timestamp: new Date().toISOString(),
@@ -779,6 +808,7 @@ export default function App() {
       addToast('warning', 'Admin Permission Required', 'Sign in as Admin to reset baseline telemetry.');
       return;
     }
+    pendingAdminSync.current = true;
     const fresh = resetAllDemoData();
     setReadings(fresh.readings);
     setCaptures(fresh.captures);
@@ -791,16 +821,19 @@ export default function App() {
     addToast('info', 'Baseline Telemetry Restored', '24-hour coastal dataset and defaults reset.');
   }, [userRole, addToast]);
 
-  const inspectCaptureById = useCallback(
-    (captureId: string) => {
-      const found = captures.find((c) => c.id === captureId);
-      if (found) {
-        setSelectedCapture(found);
-        setActiveTab('vision');
-      }
-    },
-    [captures]
-  );
+  const openSighting = useCallback((capture: VisionCapture) => {
+    setSelectedCapture(capture);
+    setActiveTab('vision');
+  }, []);
+
+  const inspectCaptureById = useCallback((captureId: string) => {
+    const found = captures.find((capture) => capture.id === captureId);
+    if (found) { openSighting(found); return; }
+    void fetchSightingEvidence(captureId).then((capture) => {
+      if (capture) openSighting(capture);
+      else addToast('warning', 'Sighting unavailable', 'This sighting may have been removed.');
+    }).catch(() => addToast('warning', 'Sighting unavailable', 'The evidence could not be loaded.'));
+  }, [captures, openSighting, addToast]);
 
   const unacknowledgedCount = useMemo(
     () => alerts.filter((a) => !a.acknowledged).length,
@@ -892,7 +925,7 @@ export default function App() {
           <PWAInstallButton />
           <p className="flex items-center gap-1.5 text-xs text-[var(--muted)]">
             {deviceStatus.status === 'ONLINE' ? <CircleCheck className="h-4 w-4 text-[var(--accent-ink)]" /> : <Sliders className="h-4 w-4" />}
-            {cloudConfig.mode === 'SIMULATION' ? 'Simulation mode' : deviceStatus.status === 'ONLINE' ? 'Station online' : 'Station offline'}
+            {isSimulation ? 'Simulation mode' : deviceStatus.status === 'ONLINE' ? 'Station online' : 'Station offline'}
           </p>
           <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-alt)] px-3 pt-2.5">
             <div className="flex items-center justify-between gap-2">
@@ -956,11 +989,12 @@ export default function App() {
               <OverviewDashboard
                 readings={readings}
                 captures={captures}
-                latestCapture={captures[0]}
+                accountStationId={session.stationId}
+                stationDevices={stationDevices}
+                simulation={isSimulation}
                 alerts={alerts}
                 calibration={calibration}
                 thresholds={thresholds}
-                cloudConfig={cloudConfig}
                 deviceStatus={deviceStatus}
                 sseConnected={sseConnected}
                 viewMode={effectiveViewMode}
@@ -983,8 +1017,9 @@ export default function App() {
                 alerts={alerts}
                 readings={readings}
                 thresholds={thresholds}
-                simulation={cloudConfig.mode === 'SIMULATION'}
+                simulation={isSimulation}
                 selectedCapture={selectedCapture}
+                selectedCaptureReadOnly={Boolean(selectedCapture && !captures.some((capture) => capture.id === selectedCapture.id))}
                 viewMode={effectiveViewMode}
                 userRole={userRole}
                 onSelectCapture={setSelectedCapture}
@@ -996,6 +1031,8 @@ export default function App() {
                 onDeleteCapture={handleDeleteCapture}
               />
             )}
+
+            {safeActiveTab === 'archive' && <ResearchArchiveView onInspect={openSighting} />}
 
             {safeActiveTab === 'alerts' && (
               <AlertsLogView
@@ -1010,7 +1047,7 @@ export default function App() {
                 onDispatchNotification={(id, channel) => void handleDispatchNotification(id, channel)}
                 onMarkNotificationAcknowledged={handleMarkNotificationAcknowledged}
                 deviceStatus={deviceStatus}
-                simulation={cloudConfig.mode === 'SIMULATION'}
+                simulation={isSimulation}
                 showPrintSummary={printSummaryOpen}
                 setShowPrintSummary={setPrintSummaryOpen}
                 onInspectCapture={inspectCaptureById}
@@ -1024,6 +1061,7 @@ export default function App() {
                 thresholds={thresholds}
                 cloudConfig={cloudConfig}
                 deviceStatus={deviceStatus}
+                stationDevices={stationDevices}
                 latestReading={readings.at(-1)}
                 auditLogs={auditLogs}
                 viewMode={effectiveViewMode}
@@ -1046,7 +1084,7 @@ export default function App() {
         </main>
       </div>
 
-      <nav aria-label="Mobile navigation" className="workspace-tabbar md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-4 no-print">
+      <nav aria-label="Mobile navigation" className="workspace-tabbar md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-5 no-print">
         {visibleNavItems.filter(({ id }) => id !== 'console').map(({ id, mobileLabel, icon: Icon }) => (
           <button key={id} type="button" onClick={() => setActiveTab(id)} aria-current={safeActiveTab === id ? 'page' : undefined}
             className="workspace-tab relative flex flex-col items-center justify-center gap-0.5 min-h-16 text-xs font-semibold">

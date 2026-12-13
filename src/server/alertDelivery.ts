@@ -15,7 +15,7 @@ export function createAlertDelivery(env: Environment, alert: IncidentAlert, cont
   const service = env.TWILIO_MESSAGING_SERVICE_SID?.trim();
   const from = env.TWILIO_FROM_NUMBER?.trim();
   const sender: Record<string, string> | undefined = service ? { MessagingServiceSid: service } : from && /^\+[1-9]\d{7,14}$/.test(from) ? { From: from } : undefined;
-  const { subject, body, smsBody } = buildAlertMessage(alert, accountStationId);
+  const { subject, body, smsBody } = buildAlertMessage(alert, accountStationId, env.APP_URL);
   const channels: Partial<Record<Channel, DeliveryRequest>> = {};
   const gmail = createGmailAlertSender(env);
 

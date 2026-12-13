@@ -1,0 +1,12 @@
+{
+  "autodeskProduct": "Fusion",
+  "type": "script",
+  "id": "rhizoguard-tawsan-station-concept",
+  "author": "RhizoGuard",
+  "description": {
+    "": "Editable Tawsan fixed-station concept envelope."
+  },
+  "version": "1.0.0",
+  "runOnStartup": false,
+  "supportedOS": "windows|mac"
+}

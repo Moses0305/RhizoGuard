@@ -1,6 +1,7 @@
 export type ConnectionType = 'WIFI' | '4G_LTE_SIM7600';
 
 export type MangroveHealthStatus =
+  | 'UNASSESSED'
   | 'HEALTHY'
   | 'LEAF_DISCOLORATION'
   | 'LEAF_LOSS'
@@ -16,7 +17,7 @@ export type VerificationStatus =
   | 'False Positive'
   | 'Resolved';
 
-export type UserRole = 'ADMIN' | 'PERSONNEL';
+export type UserRole = 'ADMIN' | 'PERSONNEL' | 'VIEWER';
 
 export type AlertSeverity = 'observation' | 'warning' | 'critical';
 
@@ -25,6 +26,7 @@ export type AlertSource = 'ESP32_HYDROLOGY' | 'RPI5_VISION' | 'DEVICE_HEARTBEAT'
 export type DeliveryStatus = 'Sent' | 'Delivered' | 'Acknowledged' | 'Failed';
 
 export interface PowerTelemetry {
+  measured?: boolean;
   battery_voltage: number;
   battery_percent: number;
   solar_charging: boolean;
@@ -75,6 +77,7 @@ export interface AlertThresholds {
 
 export type DetectionCategory =
   | 'HEALTHY_CANOPY'
+  | 'LEAF'
   | 'LEAF_DISCOLORATION'
   | 'LEAF_LOSS'
   | 'CANOPY_CHANGE'
@@ -223,16 +226,17 @@ export interface ThesisMetrics {
   totalAlerts: number;
   criticalAlerts: number;
   warningAlerts: number;
-  sensorUptimePercent: number;
-  avgNotificationLatencyMs: number;
+  validReadingPercent: number | null;
+  validReadings: number;
+  avgNotificationLatencyMs: number | null;
   confirmedThreats: number;
   falsePositives: number;
   resolvedCount: number;
   unverifiedCount: number;
-  aiPrecisionPercent: number | null;
+  reviewConfirmationPercent: number | null;
 }
 
-export type ActiveTab = 'overview' | 'vision' | 'alerts' | 'console';
+export type ActiveTab = 'overview' | 'vision' | 'alerts' | 'archive' | 'console';
 
 export type AiProviderTarget = 'auto' | 'local' | 'gemini-4-hydrogen' | 'gpt-astra' | 'claude-opus-5.5';
 
@@ -294,6 +298,7 @@ export interface AuthStatusInfo {
   adminViaEnv: boolean;
   rangerViaEnv: boolean;
   hasAdminAccount: boolean;
+  rangerInviteRequired?: boolean;
   accountCount: number;
 }
 

@@ -1,0 +1,19 @@
+Item,Per station,For two stations,Selection and field verification
+Raspberry Pi 5,1,2,Record board configuration storage and measured power draw
+Camera Module 3 and compatible Pi 5 ribbon,1,2,Confirm lens field of view and initial framing
+ESP32 development board,1,2,Confirm exact platform variant and probe interface compatibility
+pH probe and compatible conditioning board,1,2,Use reference buffers and record calibration readings
+EC probe and compatible conditioning board,1,2,Record EC standards and local salinity calibration range
+Waterproof DS18B20 probe,1,2,Compare temperature with a reference thermometer
+JSN-SR04T water-level assembly,1,2,Record module revision valid echo range and datum
+Solar module with mount,1,2,Size from measured energy use and site exposure
+Battery with compatible protection,1,2,Select chemistry and capacity after runtime calculation
+Compatible charge controller,1,2,Review component ratings and installation documentation
+Pi supply and ESP32 supply regulators,1 set,2 sets,Confirm board and peripheral load requirements
+Branch protection and disconnects,1 set,2 sets,Specify with power assembly designer
+Outdoor enclosure and equipment backplate,1,2,Verify clearances condensation and mounted sealing
+Mast and ground support,1,2,Verify authorized location and structural loads
+Camera weather housing and rigid bracket,1,2,Verify access and framing repeatability
+Wet probe bracket and level sensor arm,1 set,2 sets,Confirm tidal clearance and placement
+Cable glands weather-rated connectors conduit and restraint,1 set,2 sets,Specify from cable counts and routing
+Local MQTT LAN hardware or existing controlled station LAN,1 set,2 sets,Confirm field connectivity and coverage

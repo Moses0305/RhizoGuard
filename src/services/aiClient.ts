@@ -96,7 +96,7 @@ async function parseApiJson<T>(res: Response): Promise<{
 
 import { validateAccountContacts, type AccountContacts, type StationContact } from '../utils/accountContacts';
 import type { AlertDeliveryChannel, AlertDraftRecipient } from '../utils/alertMessage';
-import { STATIONS, getStationId, type StationId } from '../utils/stations';
+import { getStationId, type StationId } from '../utils/stations';
 
 // Browser-local fallback accounts & audit logs used ONLY on purely static/offline hosts where /api is unavailable.
 // Passwords use PBKDF2-SHA256 verification; no plaintext passcodes or server secrets live in client code.
@@ -108,7 +108,7 @@ interface LocalStaticAccount {
   contacts?: AccountContacts;
   displayName: string;
   username: string;
-  role: 'ADMIN' | 'PERSONNEL';
+  role: UserRole;
   saltHex: string;
   hashHex: string;
   createdAt: string;
@@ -236,6 +236,7 @@ export async function fetchAuthStatus(): Promise<AuthStatusInfo> {
       adminViaEnv: Boolean(json.adminViaEnv),
       rangerViaEnv: Boolean(json.rangerViaEnv),
       hasAdminAccount: Boolean(json.hasAdminAccount),
+      rangerInviteRequired: Boolean(json.rangerInviteRequired),
       accountCount: typeof json.accountCount === 'number' ? json.accountCount : 0,
     };
   } catch {
@@ -282,11 +283,8 @@ export async function registerAccount(params: {
     // Fall through only when API endpoint is unreachable on a static host
   }
 
-  if (params.role !== 'ADMIN' && params.role !== 'PERSONNEL') {
-    return {
-      ok: false,
-      error: 'Only Admin or Ranger (PERSONNEL) accounts can be created.',
-    };
+  if (params.role === 'VIEWER' && activeStaticActor?.role !== 'ADMIN') {
+    return { ok: false, error: 'Ask an Admin to create a Viewer account.' };
   }
   const normalizedUser = params.username.trim().toLowerCase();
   const displayName = params.displayName.trim();
@@ -302,7 +300,7 @@ export async function registerAccount(params: {
       displayName,
       username: normalizedUser,
       contacts: contacts.contacts,
-      role: params.role === 'ADMIN' ? 'ADMIN' : 'PERSONNEL',
+      role: params.role,
       saltHex,
       hashHex,
       createdAt: new Date().toISOString(),
@@ -461,7 +459,7 @@ export async function loginWithAccount(params: {
       actor_username: localSession.username,
       action: 'AUTH_LOGIN',
       target: localSession.username ?? localSession.displayName,
-      details: `${localSession.displayName} (${localSession.role === 'PERSONNEL' ? 'Ranger' : 'Admin'}) signed in.`,
+      details: `${localSession.displayName} (${localSession.role === 'VIEWER' ? 'Viewer' : localSession.role === 'PERSONNEL' ? 'Ranger' : 'Admin'}) signed in.`,
     });
     setAuthToken(localSession.token);
     return { ok: true, session: localSession };
@@ -479,7 +477,7 @@ export async function logoutSession(): Promise<void> {
         actor_username: activeStaticActor.username,
         action: 'AUTH_LOGOUT',
         target: activeStaticActor.username,
-        details: `${activeStaticActor.displayName} (${activeStaticActor.role === 'PERSONNEL' ? 'Ranger' : 'Admin'}) logged out.`,
+        details: `${activeStaticActor.displayName} (${activeStaticActor.role === 'VIEWER' ? 'Viewer' : activeStaticActor.role === 'PERSONNEL' ? 'Ranger' : 'Admin'}) logged out.`,
       });
     }
     activeStaticActor = null;
@@ -505,9 +503,13 @@ export async function fetchTelemetryState(): Promise<{
   alerts?: IncidentAlert[];
   auditLogs?: AuditLogEntry[];
   deviceStatus?: StationDeviceStatus;
+  stationDevices?: Record<string, StationDeviceStatus>;
+  fieldMode?: boolean;
+  thresholds?: AlertThresholds;
+  calibration?: CalibrationConfig;
 } | null> {
   try {
-    const res = await fetch(apiUrl('/api/telemetry/state'));
+    const res = await fetch(apiUrl('/api/telemetry/state'), { headers: buildAuthHeaders() });
     if (!res.ok) return null;
     const parsed = await parseApiJson<{
       ok: boolean;
@@ -517,12 +519,50 @@ export async function fetchTelemetryState(): Promise<{
       alerts?: IncidentAlert[];
       auditLogs?: AuditLogEntry[];
       deviceStatus?: StationDeviceStatus;
+      stationDevices?: Record<string, StationDeviceStatus>;
+      fieldMode?: boolean;
+      thresholds?: AlertThresholds;
+      calibration?: CalibrationConfig;
     }>(res);
     if (parsed.apiUnavailable || !parsed.data) return null;
     return parsed.data;
   } catch {
     return null;
   }
+}
+
+export type ResearchRecordKind = 'captures' | 'readings' | 'alerts';
+
+export async function fetchResearchArchive(
+  kind: ResearchRecordKind,
+  { station, from, through, offset }: { station: string; from: string; through: string; offset: number },
+  signal: AbortSignal,
+) {
+  const query = new URLSearchParams({ offset: String(offset) });
+  if (station) query.set('station', station);
+  if (from) query.set('from', from);
+  if (through) query.set('through', through);
+  const response = await fetch(apiUrl('/api/telemetry/archive/' + kind + '?' + query), { headers: buildAuthHeaders(), signal });
+  const parsed = await parseApiJson<{ records: Array<VisionCapture | SensorReading | IncidentAlert>; nextOffset: number | null; error?: string }>(response);
+  if (!response.ok || !parsed.data || !Array.isArray(parsed.data.records)) {
+    throw new Error(parsed.data?.error ?? 'The research archive is unavailable.');
+  }
+  return parsed.data;
+}
+
+export async function fetchSightingEvidence(id: string): Promise<VisionCapture | undefined> {
+  const response = await fetch(apiUrl('/api/telemetry/evidence/' + encodeURIComponent(id)), { headers: buildAuthHeaders() });
+  if (!response.ok) return;
+  const parsed = await parseApiJson<{ capture?: VisionCapture }>(response);
+  return parsed.data?.capture;
+}
+
+export async function fetchSightingWaterHistory(id: string, signal: AbortSignal): Promise<SensorReading[]> {
+  const url = apiUrl('/api/telemetry/evidence/' + encodeURIComponent(id) + '/water');
+  const response = await fetch(url, { headers: buildAuthHeaders(), signal });
+  if (!response.ok) return [];
+  const { data } = await parseApiJson<{ readings?: SensorReading[] }>(response);
+  return data?.readings ?? [];
 }
 
 export async function fetchAuditLogs(): Promise<AuditLogEntry[]> {
@@ -569,9 +609,6 @@ export async function updateAccountRole(
   role: UserRole
 ): Promise<{ ok: boolean; error?: string; account?: RegisteredAccountSummary }> {
   if (activeAuthToken?.startsWith('local-static-')) {
-    if (role !== 'ADMIN' && role !== 'PERSONNEL') {
-      return { ok: false, error: 'Only Admin or Ranger roles can be assigned to staff accounts.' };
-    }
     const accounts = readLocalStaticAccounts();
     const idx = accounts.findIndex((a) => a.id === accountId);
     if (idx < 0) return { ok: false, error: 'Account not found.' };
@@ -999,7 +1036,7 @@ export async function analyzePlantPhotoPreview(params: {
 
 export async function uploadPlantPhoto(params: {
   imageDataUrl: string;
-  stationId?: string;
+  stationId: StationId;
   sensorSnapshot?: SensorReading['calibrated'];
   personScan?: PersonScan;
   plantCondition?: 'AUTO' | 'HEALTHY' | 'UNHEALTHY';
@@ -1034,6 +1071,7 @@ export async function uploadPlantPhoto(params: {
   const requestBody: Record<string, unknown> = {
     imageDataUrl: trimmedImage,
     personScan,
+    stationId: params.stationId,
     notes: params.notes,
     provider: params.provider ?? 'auto',
     pixelMetrics: metrics,
@@ -1115,7 +1153,7 @@ export async function uploadPlantPhoto(params: {
 
   const capture: VisionCapture = {
     id: captureId,
-    station_id: getStationId(params.stationId) ?? STATIONS[0].id,
+    station_id: params.stationId,
     timestamp: nowIso,
     event_type: `AI_AUTO_UPLOAD_${status}`,
     mangrove_status: status,
@@ -1415,38 +1453,43 @@ export async function deletePlantCapture(captureId: string): Promise<{
   };
 }
 
-export function subscribeTelemetryStream(
-  onEvent: (eventType: string) => void
-): () => void {
-  if (
-    typeof window === 'undefined' ||
-    typeof EventSource === 'undefined' ||
-    activeAuthToken?.startsWith('local-static-')
-  ) {
-    return () => undefined;
+export function subscribeTelemetryStream(onEvent: (eventType: string) => void): () => void {
+  if (!activeAuthToken || activeAuthToken.startsWith('local-static-')) return () => undefined;
+  const controller = new AbortController();
+  const headers = buildAuthHeaders({ Accept: 'text/event-stream' });
+  let retry: ReturnType<typeof setTimeout> | undefined;
+
+  async function connect() {
+    try {
+      const response = await fetch(apiUrl('/api/events/stream'), { headers, signal: controller.signal });
+      if (!response.ok || !response.body || !response.headers.get('Content-Type')?.includes('text/event-stream')) return;
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value;
+        for (let boundary = buffer.indexOf('\n\n'); boundary >= 0; boundary = buffer.indexOf('\n\n')) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const event = frame.split('\n').find((line) => line.startsWith('event: '));
+          if (event) onEvent(event.slice(7));
+        }
+      }
+    } catch {
+      // Periodic reads continue while the streaming connection is down.
+    } finally {
+      if (!controller.signal.aborted) {
+        onEvent('disconnected');
+        retry = setTimeout(connect, 15_000);
+      }
+    }
   }
-  const es = new EventSource(apiUrl('/api/events/stream'));
-  const events = [
-    'connected',
-    'readings_ingested',
-    'telemetry_ingested',
-    'device_heartbeat',
-    'device_offline',
-    'capture_verified',
-    'capture_uploaded',
-    'capture_updated',
-    'capture_deleted',
-    'alert_created',
-    'alert_notification',
-    'audit_updated',
-    'alert_acknowledged',
-    'thresholds_updated',
-  ];
-  for (const evt of events) {
-    es.addEventListener(evt, () => onEvent(evt));
-  }
+
+  void connect();
   return () => {
-    es.close();
+    controller.abort();
+    clearTimeout(retry);
   };
 }
 

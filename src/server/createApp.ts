@@ -2,7 +2,8 @@ import { ALERT_CHANNELS, createAlertDelivery, sendAlertChannel } from './alertDe
 import { validateAccountContacts } from '../utils/accountContacts.ts';
 import { stationContactRevision, validateStationContacts } from './stationContacts.ts';
 import { getStationId, type StationId } from '../utils/stations.ts';
-import type { LguNotificationRecord } from '../types/telemetry.ts';
+import { createHash } from 'node:crypto';
+import type { IncidentAlert, LguNotificationRecord } from '../types/telemetry.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -32,6 +33,7 @@ import {
   recordDetections,
   recordLogoutAudit,
   registerCaptureStub,
+  sanitizeUploadedImageSource,
   registerUploadedPlantCapture,
   registerUserAccount,
   type ServerTelemetryStore,
@@ -48,10 +50,14 @@ import type { UserRole, VerificationStatus } from '../types/telemetry.ts';
 import type { openAuthDatabase } from './authDatabase.ts';
 import type { openCaptureDeletions } from './captureDeletions.ts';
 
+import { DAY_MS, stationDayStart } from '../utils/recordDates.ts';
+import type { ArchiveKind, openResearchArchive } from './researchArchive.ts';
+
 export interface CreateAppOptions {
   isServerless?: boolean;
   port?: number;
   env?: Record<string, string | undefined>;
+  researchArchive?: ReturnType<typeof openResearchArchive>;
   authDatabase?: ReturnType<typeof openAuthDatabase>;
   captureDeletions?: ReturnType<typeof openCaptureDeletions>;
 }
@@ -67,6 +73,7 @@ interface PersistedServerlessState {
   thresholds?: ServerTelemetryStore['thresholds'];
   auditLogs?: ServerTelemetryStore['auditLogs'];
   deviceStatus?: ServerTelemetryStore['deviceStatus'];
+  stationDevices?: ServerTelemetryStore['stationDevices'];
   auth?: ServerTelemetryStore['auth'];
   lastSyncedAt?: string;
 }
@@ -107,6 +114,7 @@ function hydrateServerlessStore(store: ServerTelemetryStore): void {
     if (parsed.deviceStatus && typeof parsed.deviceStatus === 'object') {
       store.deviceStatus = parsed.deviceStatus;
     }
+    if (parsed.stationDevices) store.stationDevices = parsed.stationDevices;
     if (parsed.auth && typeof parsed.auth === 'object') {
       const envSecret = (process.env.RHIZOGUARD_SESSION_SECRET ?? '').trim();
       store.auth = {
@@ -136,6 +144,7 @@ function persistServerlessStore(store: ServerTelemetryStore): void {
       thresholds: store.thresholds,
       auditLogs: store.auditLogs,
       deviceStatus: store.deviceStatus,
+      stationDevices: store.stationDevices,
       auth: store.auth,
       lastSyncedAt: store.lastSyncedAt,
     };
@@ -171,10 +180,12 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   app: Express;
   store: ServerTelemetryStore;
   broadcastSseEvent: (eventType: string, payload: unknown) => void;
+  saveMonitoringState: () => void;
 } {
   const isServerless = Boolean(options.isServerless);
   const appEnv = options.env ?? process.env;
-  const { authDatabase, captureDeletions } = options;
+  const fieldMode = appEnv.RHIZOGUARD_FIELD_MODE === 'true';
+  const { authDatabase, captureDeletions, researchArchive } = options;
   const port = options.port ?? (Number(appEnv.PORT) || 3000);
 
   const app = express();
@@ -216,6 +227,8 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   if (isServerless) {
     hydrateServerlessStore(store);
   }
+  researchArchive?.restore(store);
+  store.hasArchivedReading = researchArchive?.hasReading;
   for (const id of captureDeletions?.list() ?? []) store.deletedCaptureIds.add(id);
   store.captures = store.captures.filter((capture) => !store.deletedCaptureIds.has(capture.id));
   store.alerts = store.alerts.filter((alert) => !alert.capture_id || !store.deletedCaptureIds.has(alert.capture_id));
@@ -226,19 +239,25 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
     if (configuredSessionSecret) store.auth.sessionSecret = configuredSessionSecret;
   }
 
-  const saveIfServerless = () => {
+  const saveMonitoringState = (extra?: Parameters<NonNullable<CreateAppOptions['researchArchive']>['save']>[1]) => {
+    researchArchive?.save(store, extra);
     if (isServerless) {
       persistServerlessStore(store);
     }
   };
 
   // SSE Connected Dashboard Clients
-  const sseClients = new Set<Response>();
+  const sseClients = new Map<Response, Request>();
 
-  function broadcastSseEvent(eventType: string, payload: unknown): void {
+  function broadcastSseEvent(eventType: string, _payload: unknown): void {
     if (isServerless) return;
-    const data = `event: ${eventType}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const client of sseClients) {
+    const data = `event: ${eventType}\ndata: {}\n\n`;
+    for (const [client, request] of sseClients) {
+      if (!verifyCurrentSession(request).valid) {
+        client.end();
+        sseClients.delete(client);
+        continue;
+      }
       try {
         client.write(data);
       } catch {
@@ -248,7 +267,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   }
 
   function requireAgentAuth(req: Request, res: Response, next: NextFunction): void {
-    const configuredToken = process.env.RHIZOGUARD_AGENT_TOKEN;
+    const configuredToken = appEnv.RHIZOGUARD_AGENT_TOKEN;
     if (!verifyAgentBearerToken(req.headers.authorization, configuredToken)) {
       res.status(401).json({
         ok: false,
@@ -260,7 +279,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   }
 
   function requireDeviceKey(req: Request, res: Response, next: NextFunction): void {
-    const configuredKey = process.env.RHIZOGUARD_DEVICE_API_KEY;
+    const configuredKey = appEnv.RHIZOGUARD_DEVICE_API_KEY;
     const provided =
       typeof req.headers['x-device-api-key'] === 'string'
         ? req.headers['x-device-api-key']
@@ -275,9 +294,19 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
     next();
   }
 
+  const readRoles: UserRole[] = ['ADMIN', 'PERSONNEL', 'VIEWER'];
+
+  function verifyCurrentSession(req: Request) {
+    const session = verifySessionToken(req.headers.authorization, store.auth.sessionSecret);
+    if (session.username && !store.auth.users.some((user) => user.username === session.username && user.role === session.role)) {
+      return { ...session, valid: false };
+    }
+    return session;
+  }
+
   function requireSessionRole(allowedRoles: UserRole[]) {
     return (req: Request, res: Response, next: NextFunction): void => {
-      const verified = verifySessionToken(req.headers.authorization, store.auth.sessionSecret);
+      const verified = verifyCurrentSession(req);
       if (!verified.valid || !verified.role) {
         res.status(401).json({
           ok: false,
@@ -293,6 +322,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
         });
         return;
       }
+      if (req.method === 'GET') res.setHeader('Cache-Control', 'private, no-store');
       res.locals.actorRole = verified.role;
       res.locals.actorUsername = verified.username;
       res.locals.displayName = verified.displayName;
@@ -302,7 +332,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
 
   function requireSessionOrAgent(allowedRoles: UserRole[]) {
     return (req: Request, res: Response, next: NextFunction): void => {
-      const verified = verifySessionToken(req.headers.authorization, store.auth.sessionSecret);
+      const verified = verifyCurrentSession(req);
       if (verified.valid && verified.role) {
         if (!allowedRoles.includes(verified.role)) {
           res.status(403).json({
@@ -355,9 +385,9 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   });
 
   // Server-Sent Events (SSE) Live Update Stream
-  app.get('/api/events/stream', (req: Request, res: Response) => {
+  app.get('/api/events/stream', requireSessionRole(readRoles), (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Cache-Control', 'private, no-store, no-transform');
     if (!isServerless) {
       res.setHeader('Connection', 'keep-alive');
     }
@@ -377,8 +407,12 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
       return;
     }
 
-    sseClients.add(res);
+    sseClients.set(res, req);
     const keepAlive = setInterval(() => {
+      if (!verifyCurrentSession(req).valid) {
+        res.end();
+        return;
+      }
       try {
         res.write(': keepalive\n\n');
       } catch {
@@ -435,7 +469,8 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   });
 
   // Normalized LLM Context Snapshot
-  app.get('/api/ai/context', (_req: Request, res: Response) => {
+  app.get('/api/ai/context', requireSessionOrAgent(readRoles), (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'private, no-store');
     res.json(buildAgentContextPayload(store));
   });
 
@@ -453,7 +488,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   // Model Context Protocol (MCP) JSON-RPC 2.0 Endpoint for Claude Opus 5.5 & MCP Clients
   app.post('/api/ai/mcp', requireAgentAuth, (req: Request, res: Response) => {
     const { status, body } = handleMcpJsonRpc(req.body, store);
-    saveIfServerless();
+    saveMonitoringState();
     res.status(status).json(body);
   });
 
@@ -490,7 +525,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
             return change();
           })
         : change();
-      if (result.ok) saveIfServerless();
+      if (result.ok) saveMonitoringState();
       res.status(result.status).json(result);
     } catch (error) {
       store.auth = previousAuth;
@@ -548,7 +583,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
 
   app.post('/api/auth/register', (req: Request, res: Response) => {
     sendAuthChange(res, () => {
-      const verified = verifySessionToken(req.headers.authorization, store.auth.sessionSecret);
+      const verified = verifyCurrentSession(req);
       const actorRole = verified.valid && verified.role === 'ADMIN' ? 'ADMIN' : undefined;
       return registerUserAccount(store, req.body, appEnv, actorRole);
     });
@@ -562,19 +597,19 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     if (typeof body.username === 'string' && body.username.trim().length > 0) {
       const result = authenticateAccountLogin(store, body);
-      if (result.ok) saveIfServerless();
+      if (result.ok) saveMonitoringState();
       res.status(result.status).json(result);
       return;
     }
     const result = authenticateRoleLogin(store, body, appEnv);
-    if (result.ok) saveIfServerless();
+    if (result.ok) saveMonitoringState();
     res.status(result.status).json(result);
   });
 
   app.post('/api/auth/logout', (req: Request, res: Response) => {
     const result = recordLogoutAudit(store, req.headers.authorization);
     if (result.logged) {
-      saveIfServerless();
+      saveMonitoringState();
       broadcastSseEvent('audit_updated', { entry: result.entry });
     }
     res.json({ ok: true, logged: result.logged, auditLogs: store.auditLogs });
@@ -670,7 +705,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   });
 
   app.get('/api/auth/me', (req: Request, res: Response) => {
-    const verified = verifySessionToken(req.headers.authorization, store.auth.sessionSecret);
+    const verified = verifyCurrentSession(req);
     if (!verified.valid || !verified.role) {
       res.status(401).json({ ok: false, error: 'Session expired or invalid.' });
       return;
@@ -689,7 +724,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   });
 
   // Telemetry State Read & Client Snapshot Sync
-  app.get('/api/telemetry/state', (_req: Request, res: Response) => {
+  app.get('/api/telemetry/state', requireSessionRole(readRoles), (_req: Request, res: Response) => {
     res.json({
       ok: true,
       readings: store.readings,
@@ -698,16 +733,111 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
       alerts: store.alerts,
       calibration: store.calibration,
       thresholds: store.thresholds,
-      auditLogs: store.auditLogs,
+      auditLogs: res.locals.actorRole === 'ADMIN' ? store.auditLogs : [],
       deviceStatus: store.deviceStatus,
+      stationDevices: store.stationDevices,
+      fieldMode,
       lastSyncedAt: store.lastSyncedAt,
     });
   });
 
 
+  app.get('/api/telemetry/archive/:kind', requireSessionRole(readRoles), (req, res) => {
+    if (!researchArchive) {
+      res.status(503).json({ ok: false, error: 'The research archive requires a Node deployment with persistent storage.' });
+      return;
+    }
+    const { kind } = req.params;
+    const { from, through, station, offset } = req.query;
+    const at = from === undefined ? 0 : stationDayStart(String(from));
+    const until = through === undefined ? 8.64e15 : stationDayStart(String(through)) + DAY_MS;
+    const stationId = station === undefined ? '' : getStationId(station);
+    const start = offset === undefined ? 0 : Number(offset);
+    if (!['readings', 'captures', 'alerts'].includes(kind) || !Number.isFinite(at) ||
+        !Number.isFinite(until) || at >= until || stationId === undefined || !Number.isSafeInteger(start) || start < 0) {
+      res.status(400).json({ ok: false, error: 'Choose a valid record type, station and date range.' });
+      return;
+    }
+    const limit = kind === 'captures' ? 8 : 40;
+    const result = researchArchive.list(kind as ArchiveKind, at, until, stationId, start, limit);
+    res.json({ ok: true, records: result.records, nextOffset: result.hasMore ? start + limit : null });
+  });
+
+  app.get('/api/telemetry/evidence/:captureId/:detail?', requireSessionRole(readRoles), (req, res) => {
+    const id = req.params.captureId;
+    const capture = store.deletedCaptureIds.has(id) ? undefined :
+      store.captures.find((item) => item.id === id) ?? researchArchive?.find('captures', id);
+    if (!capture) {
+      res.status(404).json({ ok: false, error: 'This sighting is unavailable.' });
+      return;
+    }
+    if (req.params.detail === 'water') {
+      const end = Date.parse(capture.timestamp);
+      const start = end - 3 * 60 * 60 * 1000;
+      const archived = researchArchive?.list('readings', start, end + 1, capture.station_id, 0, 720).records ?? [];
+      const recent = store.readings.filter((reading) => {
+        const at = Date.parse(reading.timestamp);
+        return reading.station_id === capture.station_id && at >= start && at <= end;
+      });
+      const readings = [...new Map([...archived, ...recent].map((reading) => [reading.id, reading])).values()];
+      res.json({ ok: true, readings });
+      return;
+    }
+    res.json({ ok: true, capture });
+  });
+
   const recentDispatches = new Map<string, number>();
   const inFlightAlerts = new Set<string>();
   const acceptedContacts = new Map<string, { expiresAt: number; records: Map<string, LguNotificationRecord> }>();
+
+  function deliveryKey(alert: IncidentAlert, channel: string, address: string) {
+    return createHash('sha256').update(JSON.stringify([alert.station_id, alert.id, channel, address])).digest('hex');
+  }
+
+  async function dispatchNewGatewayAlerts(alerts: IncidentAlert[]) {
+    if (appEnv.RHIZOGUARD_AUTO_NOTIFY !== 'true' || !researchArchive) return;
+    for (const alert of alerts) {
+      const station = getStationId(alert.station_id);
+      const age = Date.now() - Date.parse(alert.timestamp);
+      const eligible = alert.severity === 'critical' ||
+        (appEnv.RHIZOGUARD_AUTO_NOTIFY_WARNINGS === 'true' && alert.severity === 'warning');
+      if (!station || !eligible || !(age >= -60_000 && age <= 600_000)) continue;
+      const alertKey = station + ':' + alert.id;
+      if (inFlightAlerts.has(alertKey)) continue;
+      inFlightAlerts.add(alertKey);
+      try {
+        const contacts = readStationContacts(station);
+        const records = await Promise.all(contacts.flatMap((contact, index) => {
+          const providers = createAlertDelivery(appEnv, alert, contact);
+          return ALERT_CHANNELS.flatMap((channel) => {
+            const request = providers[channel];
+            const address = channel === 'Email' ? contact.gmail : contact.phone;
+            const key = deliveryKey(alert, channel, address);
+            if (!request || !researchArchive.claimDelivery(key)) return [];
+            return [sendAlertChannel(alert.id, channel, request, 'Station contact ' + (index + 1)).then((record) => {
+              researchArchive.completeDelivery(key, JSON.stringify(record));
+              return record;
+            })];
+          });
+        }));
+        if (!records.length) continue;
+        const currentAlert = store.alerts.find((item) => item.id === alert.id) ?? alert;
+        currentAlert.notifications = [...records, ...currentAlert.notifications];
+        appendAuditLog(store, 'ADMIN', 'AUTO_DISPATCH_LGU_CONTACTS', alert.id,
+          records.map((record) => record.channel + ': ' + record.status).join(', '), 'Station gateway');
+        saveMonitoringState({ alerts: [currentAlert] });
+        broadcastSseEvent('alert_notification', { alertId: alert.id });
+      } finally {
+        inFlightAlerts.delete(alertKey);
+      }
+    }
+  }
+
+  function queueGatewayAlerts(alerts: IncidentAlert[]) {
+    void dispatchNewGatewayAlerts(alerts).catch((error: unknown) => {
+      console.error('RhizoGuard automatic notification could not finish:', error instanceof Error ? error.message : 'Unknown error');
+    });
+  }
 
   app.post('/api/telemetry/alerts/:alertId/notify', requireSessionRole(['ADMIN', 'PERSONNEL']), loadNotificationAccount, async (req, res) => {
     const account = res.locals.notificationAccount as ServerTelemetryStore['auth']['users'][number] | undefined;
@@ -756,6 +886,13 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
 
     const alertKey = stationId + ':' + alert.id;
     const prior = acceptedContacts.get(alertKey)?.records ?? new Map<string, LguNotificationRecord>();
+    for (const target of targets) {
+      const saved = researchArchive?.deliveryOutcome(deliveryKey(alert, target.channel, target.address));
+      if (typeof saved === 'string') {
+        const record = JSON.parse(saved) as LguNotificationRecord;
+        if (record.status === 'Sent') prior.set(target.key, record);
+      }
+    }
     const pending = targets.flatMap((target) => target.request && !prior.has(target.key) ? [{ ...target, request: target.request }] : []);
     if (inFlightAlerts.has(alertKey) || (pending.length && recentDispatches.has(account.id))) {
       res.status(429).json({ ok: false, error: 'A notification was just requested. Wait 30 seconds and try again.' });
@@ -780,7 +917,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
         appendAuditLog(store, account.role, 'DISPATCH_LGU_CONTACTS', alert.id,
           records.map((record) => record.channel + ': ' + record.status).join(', '), account.displayName, account.username);
         store.lastSyncedAt = new Date().toISOString();
-        saveIfServerless();
+        saveMonitoringState();
         broadcastSseEvent('alert_notification', { alertId: alert.id });
       }
       const drafts = targets.filter((target) => !prior.has(target.key))
@@ -795,7 +932,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
     }
   });
 
-  app.get('/api/telemetry/audit', (_req: Request, res: Response) => {
+  app.get('/api/telemetry/audit', requireSessionRole(['ADMIN']), (_req: Request, res: Response) => {
     res.json({ ok: true, auditLogs: store.auditLogs });
   });
 
@@ -805,10 +942,11 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
       res.status(400).json({ ok: false, error: 'Invalid telemetry sync payload.' });
       return;
     }
-    if (Array.isArray(body.readings) && body.readings.length > 0) {
+    const hasLiveGateway = fieldMode || Object.values(store.stationDevices).some((device) => device.firmware_mode === 'GATEWAY_READY');
+    if (!hasLiveGateway && Array.isArray(body.readings) && body.readings.length > 0) {
       store.readings = body.readings.slice(-96) as typeof store.readings;
     }
-    if (Array.isArray(body.captures) && body.captures.length > 0) {
+    if (!hasLiveGateway && Array.isArray(body.captures) && body.captures.length > 0) {
       const incoming = (body.captures as typeof store.captures)
         .filter((capture) => !store.deletedCaptureIds.has(capture.id));
       if (incoming.length > 0) {
@@ -821,7 +959,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
           .slice(0, 60);
       }
     }
-    if (Array.isArray(body.alerts)) {
+    if (!hasLiveGateway && Array.isArray(body.alerts)) {
       const byId = new Map(store.alerts.map((alert) => [alert.id, alert]));
       store.alerts = (body.alerts as typeof store.alerts)
         .filter((alert) => !alert.capture_id || !store.deletedCaptureIds.has(alert.capture_id))
@@ -853,11 +991,11 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
         .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
         .slice(0, 120);
     }
-    if (body.deviceStatus && typeof body.deviceStatus === 'object') {
+    if (!hasLiveGateway && body.deviceStatus && typeof body.deviceStatus === 'object') {
       store.deviceStatus = body.deviceStatus as typeof store.deviceStatus;
     }
     store.lastSyncedAt = new Date().toISOString();
-    saveIfServerless();
+    saveMonitoringState();
     res.json({ ok: true, lastSyncedAt: store.lastSyncedAt });
   });
 
@@ -887,9 +1025,15 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
             ? 'Site Admin'
             : 'Field Ranger';
       const account = res.locals.notificationAccount as ServerTelemetryStore['auth']['users'][number] | undefined;
-      const stationId = getStationId(account?.contacts?.stationId);
+      const requestedStation = req.body?.stationId;
+      const selectedStation = getStationId(requestedStation);
+      if (requestedStation !== undefined && !selectedStation) {
+        res.status(400).json({ ok: false, error: 'Choose Station 01 or Station 02 for this photo.' });
+        return;
+      }
+      const stationId = selectedStation ?? getStationId(account?.contacts?.stationId);
       if (account && !stationId) {
-        res.status(409).json({ ok: false, error: 'Choose your assigned station in Notification contacts before saving a sighting.' });
+        res.status(409).json({ ok: false, error: 'Choose the station where the photo was taken before saving the sighting.' });
         return;
       }
       const result = await registerUploadedPlantCapture(store, req.body, actorRole, actorName, appEnv, stationId);
@@ -897,7 +1041,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
         res.status(result.status).json(result);
         return;
       }
-      saveIfServerless();
+      saveMonitoringState();
       broadcastSseEvent('capture_uploaded', { capture: result.capture });
       if (result.newAlert) {
         broadcastSseEvent('alert_created', { alert: result.newAlert });
@@ -938,7 +1082,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
         res.status(result.status).json(result);
         return;
       }
-      saveIfServerless();
+      saveMonitoringState();
       broadcastSseEvent('capture_updated', { capture: result.capture });
       broadcastSseEvent('audit_updated', {});
       res.status(result.status).json({
@@ -980,7 +1124,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
         res.status(result.status).json(result);
         return;
       }
-      saveIfServerless();
+      saveMonitoringState();
       broadcastSseEvent('capture_deleted', { captureId: result.deletedId });
       broadcastSseEvent('audit_updated', {});
       res.status(result.status).json({
@@ -999,19 +1143,24 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
       res.status(400).json({ ok: false, error: result.error });
       return;
     }
-    saveIfServerless();
+    saveMonitoringState();
     broadcastSseEvent('thresholds_updated', { thresholds: result.thresholds });
     res.json({ ok: true, thresholds: result.thresholds, auditLogs: store.auditLogs });
   });
 
   // Phase 2 Hardware Gateway Ingestion Endpoints (Raspberry Pi 5 -> HTTPS API)
   app.post('/api/ingest/readings', requireDeviceKey, (req: Request, res: Response) => {
+    if (!getStationId(req.body?.station_id)) {
+      res.status(400).json({ ok: false, error: 'Choose Station 01 or Station 02.' });
+      return;
+    }
     const result = ingestBatchReadings(store, req.body);
     if (!result.ok) {
       res.status(400).json(result);
       return;
     }
-    saveIfServerless();
+    saveMonitoringState({ readings: result.readings, alerts: result.newAlerts });
+    queueGatewayAlerts(result.newAlerts);
     broadcastSseEvent('readings_ingested', {
       ingestedCount: result.ingestedCount,
       deviceStatus: store.deviceStatus,
@@ -1021,12 +1170,31 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
   });
 
   app.post('/api/ingest/captures', requireDeviceKey, (req: Request, res: Response) => {
-    const result = registerCaptureStub(store, req.body);
+    const stationId = getStationId(req.body?.station_id);
+    const image = sanitizeUploadedImageSource(req.body?.image_url);
+    if (!stationId || !image.valid) {
+      res.status(400).json({ ok: false, error: 'A fixed station and a valid capture image are required.' });
+      return;
+    }
+    if (typeof req.body.id === 'string' && store.deletedCaptureIds.has(req.body.id)) {
+      res.status(410).json({ ok: false, error: 'This capture was already removed.' });
+      return;
+    }
+    const existing = typeof req.body.id === 'string' ? researchArchive?.find('captures', req.body.id) : undefined;
+    if (existing) {
+      if (existing.station_id !== stationId) {
+        res.status(409).json({ ok: false, error: 'This capture ID belongs to another station.' });
+        return;
+      }
+      res.json({ ok: true, capture: existing });
+      return;
+    }
+    const result = registerCaptureStub(store, { ...req.body, station_id: stationId, image_url: image.imageUrl });
     if (!result.ok) {
       res.status(400).json(result);
       return;
     }
-    saveIfServerless();
+    saveMonitoringState();
     broadcastSseEvent('capture_registered', { capture: result.capture });
     res.json(result);
   });
@@ -1037,7 +1205,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
       res.status(404).json(result);
       return;
     }
-    saveIfServerless();
+    saveMonitoringState();
     broadcastSseEvent('assessment_recorded', { capture: result.capture });
     res.json(result);
   });
@@ -1048,14 +1216,19 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
       res.status(404).json(result);
       return;
     }
-    saveIfServerless();
+    saveMonitoringState();
+    queueGatewayAlerts(result.alerts ?? []);
     broadcastSseEvent('detection_recorded', { capture: result.capture, alert: result.alert });
     res.json(result);
   });
 
   app.post('/api/devices/heartbeat', requireDeviceKey, (req: Request, res: Response) => {
     const result = processHeartbeat(store, req.body);
-    saveIfServerless();
+    if (!result.ok) {
+      res.status(400).json({ ok: false, error: 'Choose Station 01 or Station 02.' });
+      return;
+    }
+    saveMonitoringState();
     broadcastSseEvent('device_heartbeat', result.deviceStatus);
     res.json(result);
   });
@@ -1067,7 +1240,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
         ? req.body.reason.trim().slice(0, 200)
         : 'Simulated missed Raspberry Pi 5 gateway heartbeat';
     const result = markDeviceOffline(store, actorRole, reason);
-    saveIfServerless();
+    saveMonitoringState();
     broadcastSseEvent('device_offline', result);
     res.json(result);
   });
@@ -1079,7 +1252,8 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
       res.status(400).json({ ok: false, error: result.error });
       return;
     }
-    saveIfServerless();
+    saveMonitoringState();
+    if (getStationId(result.reading?.station_id)) queueGatewayAlerts(result.newAlerts ?? []);
     broadcastSseEvent('telemetry_ingested', {
       readingId: result.reading?.id,
       captureId: result.capture?.id,
@@ -1102,7 +1276,7 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
       target.acknowledged = true;
       appendAuditLog(store, actorRole, 'ACKNOWLEDGE_ALERT', alertId, `Acknowledged "${target.title}".`);
       store.lastSyncedAt = new Date().toISOString();
-      saveIfServerless();
+      saveMonitoringState();
       broadcastSseEvent('alert_acknowledged', { alertId });
       res.json({ ok: true, alert: target });
     }
@@ -1152,11 +1326,11 @@ export function createRhizoGuardApp(options: CreateAppOptions = {}): {
         `Marked capture ${captureId} as ${status}.`
       );
       store.lastSyncedAt = new Date().toISOString();
-      saveIfServerless();
+      saveMonitoringState();
       broadcastSseEvent('capture_verified', { captureId, status });
       res.json({ ok: true, capture: target });
     }
   );
 
-  return { app, store, broadcastSseEvent };
+  return { app, store, broadcastSseEvent, saveMonitoringState };
 }

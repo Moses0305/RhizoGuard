@@ -85,6 +85,8 @@ export interface ServerTelemetryStore {
   thresholds: AlertThresholds;
   auditLogs: AuditLogEntry[];
   deviceStatus: StationDeviceStatus;
+  stationDevices: Record<string, StationDeviceStatus>;
+  hasArchivedReading?: (id: string) => boolean;
   seenReadingIds: Set<string>;
   auth: ServerAuthState;
   lastSyncedAt: string;
@@ -94,13 +96,14 @@ export function createInitialServerStore(
   anchorIso = new Date().toISOString(),
   env: Record<string, string | undefined> = process.env
 ): ServerTelemetryStore {
-  const readings = createSeedSensorReadings(anchorIso);
+  const fieldMode = env.RHIZOGUARD_FIELD_MODE === 'true';
+  const readings = fieldMode ? [] : createSeedSensorReadings(anchorIso);
   const envSecret = (env.RHIZOGUARD_SESSION_SECRET ?? '').trim();
   return {
     readings,
-    captures: createSeedVisionCaptures(anchorIso),
+    captures: fieldMode ? [] : createSeedVisionCaptures(anchorIso),
     deletedCaptureIds: new Set(),
-    alerts: createSeedAlerts(anchorIso),
+    alerts: fieldMode ? [] : createSeedAlerts(anchorIso),
     calibration: { ...DEFAULT_CALIBRATION },
     thresholds: {
       ph: { ...DEFAULT_THRESHOLDS.ph },
@@ -108,8 +111,9 @@ export function createInitialServerStore(
       water_temp_c: { ...DEFAULT_THRESHOLDS.water_temp_c },
       water_level_cm: { ...DEFAULT_THRESHOLDS.water_level_cm },
     },
-    auditLogs: createSeedAuditLogs(anchorIso),
-    deviceStatus: createSeedDeviceStatus(anchorIso),
+    auditLogs: fieldMode ? [] : createSeedAuditLogs(anchorIso),
+    deviceStatus: { ...createSeedDeviceStatus(anchorIso), ...(fieldMode ? { status: 'OFFLINE' as const } : {}) },
+    stationDevices: {},
     seenReadingIds: new Set(readings.map((r) => r.id)),
     auth: {
       users: [],
@@ -175,7 +179,7 @@ export function validateRolePermission(
     };
   }
   const normalized = roleHeader.trim().toUpperCase();
-  if (normalized !== 'ADMIN' && normalized !== 'PERSONNEL') {
+  if (normalized !== 'ADMIN' && normalized !== 'PERSONNEL' && normalized !== 'VIEWER') {
     return {
       allowed: false,
       role: defaultWhenUnset,
@@ -264,6 +268,7 @@ export function getAuthStatus(
     adminViaEnv,
     rangerViaEnv,
     hasAdminAccount,
+    rangerInviteRequired: Boolean(env.RHIZOGUARD_RANGER_INVITE_CODE?.trim()),
     accountCount: store.auth.users.length,
   };
 }
@@ -275,6 +280,7 @@ function getDefaultLandingTabForRole(role: UserRole): ActiveTab {
 
 function getDefaultDisplayNameForRole(role: UserRole): string {
   if (role === 'ADMIN') return 'System Administrator';
+  if (role === 'VIEWER') return 'Viewer';
   return 'Bantay Dagat / MENRO Ranger';
 }
 
@@ -353,7 +359,7 @@ export function verifySessionToken(
       exp?: number;
     };
     if (
-      (claims.role !== 'ADMIN' && claims.role !== 'PERSONNEL') ||
+      (claims.role !== 'ADMIN' && claims.role !== 'PERSONNEL' && claims.role !== 'VIEWER') ||
       typeof claims.exp !== 'number' ||
       Date.now() > claims.exp
     ) {
@@ -384,6 +390,9 @@ export function claimInitialPasscode(
     return { ok: false, status: 400, error: 'Invalid setup request body.' };
   }
   const b = rawBody as Record<string, unknown>;
+  if (b.role !== undefined && b.role !== 'ADMIN' && b.role !== 'PERSONNEL') {
+    return { ok: false, status: 400, error: 'Shared passcodes are for Admin and Ranger roles.' };
+  }
   const role = b.role === 'PERSONNEL' ? 'PERSONNEL' : 'ADMIN';
   const passcode = typeof b.passcode === 'string' ? b.passcode.trim() : '';
   const displayName =
@@ -400,7 +409,8 @@ export function claimInitialPasscode(
   }
 
   if (role === 'ADMIN') {
-    if ((env.RHIZOGUARD_ADMIN_PASSCODE ?? '').trim() || store.auth.adminPasscodeHash) {
+    if ((env.RHIZOGUARD_ADMIN_PASSCODE ?? '').trim() || store.auth.adminPasscodeHash ||
+        store.auth.users.some((user) => user.role === 'ADMIN')) {
       return {
         ok: false,
         status: 409,
@@ -416,6 +426,10 @@ export function claimInitialPasscode(
       `Claimed initial Admin workspace passcode (${displayName}).`
     );
   } else {
+    if (env.RHIZOGUARD_RANGER_INVITE_CODE?.trim() || env.RHIZOGUARD_ADMIN_PASSCODE?.trim() ||
+        store.auth.adminPasscodeHash || store.auth.users.some((user) => user.role === 'ADMIN')) {
+      return { ok: false, status: 403, error: 'Ask the station Admin to enroll your Ranger account.' };
+    }
     if ((env.RHIZOGUARD_RANGER_PASSCODE ?? '').trim() || store.auth.rangerPasscodeHash) {
       return {
         ok: false,
@@ -572,14 +586,18 @@ export function registerUserAccount(
   const password = typeof b.password === 'string' ? b.password : '';
   const inviteCode = typeof b.inviteCode === 'string' ? b.inviteCode.trim() : '';
   const rawRole = typeof b.role === 'string' ? b.role.trim().toUpperCase() : 'PERSONNEL';
-  if (rawRole !== 'ADMIN' && rawRole !== 'PERSONNEL') {
-    return {
-      ok: false,
-      status: 400,
-      error: 'Accounts must be either Ranger (PERSONNEL) or Admin (ADMIN).',
-    };
+  if (rawRole !== 'ADMIN' && rawRole !== 'PERSONNEL' && rawRole !== 'VIEWER') {
+    return { ok: false, status: 400, error: 'Choose Admin, Ranger, or Viewer.' };
   }
-  const role: UserRole = rawRole === 'ADMIN' ? 'ADMIN' : 'PERSONNEL';
+  const role: UserRole = rawRole;
+  if (role === 'VIEWER' && actorRole !== 'ADMIN') {
+    return { ok: false, status: 403, error: 'Ask an Admin to create a Viewer account.' };
+  }
+  const rangerInviteCode = env.RHIZOGUARD_RANGER_INVITE_CODE?.trim();
+  if (role === 'PERSONNEL' && actorRole !== 'ADMIN' && rangerInviteCode &&
+      !verifyPasscodeAgainstEnvOrHash(inviteCode, rangerInviteCode, undefined)) {
+    return { ok: false, status: 403, error: 'Enter the Ranger invite code or ask an Admin to add your account.' };
+  }
 
   if (displayName.length < 2 || displayName.length > 60) {
     return { ok: false, status: 400, error: 'Full name must be between 2 and 60 characters.' };
@@ -610,7 +628,7 @@ export function registerUserAccount(
   // additional Admin self-registrations require either an existing Admin session or the Station Admin Code.
   const hasExistingAdminAccount = store.auth.users.some((u) => u.role === 'ADMIN');
   const hasStationAdminLock =
-    hasExistingAdminAccount || Boolean(store.auth.adminPasscodeHash);
+    hasExistingAdminAccount || Boolean(store.auth.adminPasscodeHash) || Boolean(env.RHIZOGUARD_ADMIN_PASSCODE?.trim());
 
   if (role === 'ADMIN' && actorRole !== 'ADMIN' && hasStationAdminLock) {
     const validCode = verifyPasscodeAgainstEnvOrHash(
@@ -644,7 +662,7 @@ export function registerUserAccount(
     actorRole ?? role,
     'AUTH_REGISTER',
     contacts.contacts.stationId,
-    `Created ${role === 'PERSONNEL' ? 'Ranger' : 'Admin'} account for ${displayName} (${username}).`,
+    `Created ${role === 'VIEWER' ? 'Viewer' : role === 'PERSONNEL' ? 'Ranger' : 'Admin'} account for ${displayName} (${username}).`,
     displayName,
     username
   );
@@ -688,7 +706,7 @@ export function authenticateAccountLogin(
     user.role,
     'AUTH_LOGIN',
     STATION_ID,
-    `${user.role === 'PERSONNEL' ? 'Ranger' : 'Admin'} logged in: ${user.displayName} (${user.username}).`,
+    `${user.role === 'VIEWER' ? 'Viewer' : user.role === 'PERSONNEL' ? 'Ranger' : 'Admin'} logged in: ${user.displayName} (${user.username}).`,
     user.displayName,
     user.username
   );
@@ -724,8 +742,8 @@ export function updateAccountRoleByAdmin(
 ): { ok: boolean; status: number; error?: string; account?: RegisteredAccountSummary } {
   const b = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
   const rawRole = typeof b.role === 'string' ? b.role.trim().toUpperCase() : '';
-  if (rawRole !== 'ADMIN' && rawRole !== 'PERSONNEL') {
-    return { ok: false, status: 400, error: 'Role must be ADMIN or PERSONNEL (Ranger).' };
+  if (rawRole !== 'ADMIN' && rawRole !== 'PERSONNEL' && rawRole !== 'VIEWER') {
+    return { ok: false, status: 400, error: 'Choose Admin, Ranger, or Viewer.' };
   }
   const target = store.auth.users.find((u) => u.id === accountId);
   if (!target) {
@@ -1566,12 +1584,7 @@ export function ingestServerPacket(
   store.seenReadingIds.add(readingId);
   store.readings = [...store.readings.slice(-95), reading];
 
-  store.deviceStatus = {
-    ...store.deviceStatus,
-    device_id: payload.station_id,
-    status: 'ONLINE',
-    last_heartbeat_at: payload.timestamp,
-  };
+  if (getStationId(payload.station_id)) processHeartbeat(store, { device_id: payload.station_id, firmware_mode: 'GATEWAY_READY' });
 
   const newAlerts: IncidentAlert[] = [];
   const violations = evaluateSensorThresholds(calibrated, store.thresholds);
@@ -1661,7 +1674,7 @@ export function ingestServerPacket(
   }
 
   if (newAlerts.length > 0) {
-    store.alerts = [...newAlerts, ...store.alerts.slice(0, 99)];
+    store.alerts = [...newAlerts, ...store.alerts].slice(0, 100);
   }
   store.lastSyncedAt = new Date().toISOString();
 
@@ -1725,7 +1738,7 @@ export function ingestBatchReadings(
         ? row.id.trim()
         : `gw-rd-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
 
-    if (store.seenReadingIds.has(id)) {
+    if (store.seenReadingIds.has(id) || store.hasArchivedReading?.(id)) {
       deduplicatedCount += 1;
       continue;
     }
@@ -1779,7 +1792,7 @@ export function ingestBatchReadings(
         )
       ) {
         newAlerts.push({
-          id: `gw-fault-${Date.now()}-${flaggedFaults}`,
+          id: `gw-fault-${stationId}-${id}`,
           station_id: stationId,
           timestamp,
           source: 'ESP32_HYDROLOGY',
@@ -1795,15 +1808,18 @@ export function ingestBatchReadings(
     }
 
     const calibrated = applyCalibration(raw, store.calibration);
+    const power = row.power as Record<string, unknown> | undefined;
+    const hasPower = Number.isFinite(power?.battery_voltage) && Number.isFinite(power?.battery_percent);
     const reading: SensorReading = {
       id,
       station_id: stationId,
       timestamp,
       connection_type: row.connection_type === 'WIFI' ? 'WIFI' : '4G_LTE_SIM7600',
       power: {
-        battery_voltage: Number((row.power as Record<string, unknown> | undefined)?.battery_voltage ?? 12.6),
-        battery_percent: Number((row.power as Record<string, unknown> | undefined)?.battery_percent ?? 88),
-        solar_charging: Boolean((row.power as Record<string, unknown> | undefined)?.solar_charging ?? true),
+        measured: hasPower,
+        battery_voltage: hasPower ? Number(power?.battery_voltage) : 0,
+        battery_percent: hasPower ? Number(power?.battery_percent) : 0,
+        solar_charging: hasPower && power?.solar_charging === true,
       },
       raw,
       calibrated,
@@ -1826,7 +1842,7 @@ export function ingestBatchReadings(
         continue;
       }
       newAlerts.push({
-        id: `gw-alt-${Date.now()}-${v.metric_key}`,
+        id: `gw-alt-${stationId}-${id}-${v.metric_key}`,
         station_id: stationId,
         timestamp,
         source: 'ESP32_HYDROLOGY',
@@ -1846,12 +1862,7 @@ export function ingestBatchReadings(
   if (newAlerts.length > 0) {
     store.alerts = [...newAlerts, ...store.alerts.slice(0, 99)];
   }
-  store.deviceStatus = {
-    ...store.deviceStatus,
-    device_id: stationId,
-    status: 'ONLINE',
-    last_heartbeat_at: new Date().toISOString(),
-  };
+  processHeartbeat(store, { device_id: stationId, firmware_mode: 'GATEWAY_READY' });
   store.lastSyncedAt = new Date().toISOString();
 
   return {
@@ -1874,21 +1885,20 @@ export function registerCaptureStub(
   const b = rawBody as Record<string, unknown>;
   const status = (typeof b.mangrove_status === 'string'
     ? b.mangrove_status
-    : 'HEALTHY') as MangroveHealthStatus;
+    : 'UNASSESSED') as MangroveHealthStatus;
   const stationId = typeof b.station_id === 'string' && b.station_id.trim() ? b.station_id.trim() : STATION_ID;
-  const latestReading = latestWaterReading(store.readings, stationId);
+  const timestamp = typeof b.timestamp === 'string' && Number.isFinite(Date.parse(b.timestamp))
+    ? b.timestamp : new Date().toISOString();
+  const latestReading = latestWaterReading(store.readings, stationId, Date.parse(timestamp));
   const capture: VisionCapture = {
     id: typeof b.id === 'string' && b.id.trim() ? b.id.trim() : `gw-cap-${Date.now()}`,
     station_id: stationId,
-    timestamp:
-      typeof b.timestamp === 'string' && !Number.isNaN(Date.parse(b.timestamp))
-        ? b.timestamp
-        : new Date().toISOString(),
+    timestamp,
     event_type: typeof b.event_type === 'string' ? b.event_type : 'SCHEDULED_HEALTH_CHECK',
     mangrove_status: status,
-    confidence: Number(b.confidence ?? 0.9),
+    confidence: Number(b.confidence ?? 0),
     model_version:
-      typeof b.model_version === 'string' ? b.model_version : 'rhizoguard-vis-v1.0-mock',
+      typeof b.model_version === 'string' ? b.model_version : 'unassessed',
     human_detected: Boolean(b.human_detected),
     physical_damage_detected: Boolean(b.physical_damage_detected),
     detections: Array.isArray(b.detections) ? b.detections : [],
@@ -1897,12 +1907,14 @@ export function registerCaptureStub(
         ? b.image_url
         : VISION_IMAGE_PATHS.HEALTHY,
     verification_status: 'Unverified',
-    sensor_snapshot: latestReading?.calibrated,
+    sensor_snapshot: latestReading && Date.parse(timestamp) - Date.parse(latestReading.timestamp) <= 3_600_000 ? latestReading.calibrated : undefined,
   };
   if (store.deletedCaptureIds.has(capture.id)) {
     return { ok: false, error: 'This capture was already removed.' };
   }
-  store.captures = [capture, ...store.captures.filter((c) => c.id !== capture.id).slice(0, 59)];
+  const existing = store.captures.find((item) => item.id === capture.id);
+  if (existing) return { ok: true, capture: existing };
+  store.captures = [capture, ...store.captures.slice(0, 59)];
   store.lastSyncedAt = new Date().toISOString();
   return { ok: true, capture };
 }
@@ -1932,7 +1944,7 @@ export function recordAiAssessment(
 export function recordDetections(
   store: ServerTelemetryStore,
   rawBody: unknown
-): { ok: boolean; error?: string; capture?: VisionCapture; alert?: IncidentAlert } {
+): { ok: boolean; error?: string; capture?: VisionCapture; alert?: IncidentAlert; alerts?: IncidentAlert[] } {
   if (!rawBody || typeof rawBody !== 'object') {
     return { ok: false, error: 'Invalid detection payload.' };
   }
@@ -1954,34 +1966,33 @@ export function recordDetections(
   }
   if (typeof b.confidence === 'number') target.confidence = b.confidence;
 
-  const evalRes = evaluateVisionThreat(target);
-  let createdAlert: IncidentAlert | undefined;
-  if (
-    evalRes.shouldAlert &&
-    !shouldDebounceAlert(
-      store.alerts,
-      { station_id: target.station_id, source: 'RPI5_VISION', title: evalRes.title },
-      target.timestamp,
-      10
-    )
-  ) {
-    createdAlert = {
-      id: `gw-vis-alt-${Date.now()}`,
+  const findings = [evaluateVisionThreat({ ...target, human_detected: false,
+    mangrove_status: target.mangrove_status === 'HUMAN_PRESENCE' ? 'UNASSESSED' : target.mangrove_status })];
+  if (target.human_detected || target.mangrove_status === 'HUMAN_PRESENCE') {
+    const personConfidence = target.detections.filter(isPersonBox).reduce((max, box) => Math.max(max, box.confidence), 0);
+    findings.push(evaluateVisionThreat({ ...target, human_detected: true, confidence: personConfidence || target.confidence }));
+  }
+  const alerts: IncidentAlert[] = [];
+  for (const finding of findings) {
+    if (!finding.shouldAlert || store.alerts.some((alert) => alert.capture_id === target.id && alert.title === finding.title) ||
+        shouldDebounceAlert(store.alerts, { station_id: target.station_id, source: 'RPI5_VISION', title: finding.title }, target.timestamp, 10)) continue;
+    alerts.push({
+      id: `gw-vis-alt-${target.id}-${findings.indexOf(finding)}`,
       station_id: target.station_id,
       timestamp: target.timestamp,
       source: 'RPI5_VISION',
-      severity: evalRes.severity,
-      title: evalRes.title,
-      description: evalRes.description,
+      severity: finding.severity,
+      title: finding.title,
+      description: finding.description,
       capture_id: target.id,
       acknowledged: false,
       verification_status: 'Unverified',
       notifications: [],
-    };
-    store.alerts = [createdAlert, ...store.alerts.slice(0, 99)];
+    });
   }
+  store.alerts = [...alerts, ...store.alerts].slice(0, 100);
   store.lastSyncedAt = new Date().toISOString();
-  return { ok: true, capture: target, alert: createdAlert };
+  return { ok: true, capture: target, alert: alerts[0], alerts };
 }
 
 export function processHeartbeat(
@@ -1989,17 +2000,19 @@ export function processHeartbeat(
   rawBody: unknown
 ): { ok: boolean; deviceStatus: StationDeviceStatus } {
   const b = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+  const stationId = getStationId(b.device_id ?? b.station_id ?? store.deviceStatus.device_id);
+  if (!stationId) return { ok: false, deviceStatus: store.deviceStatus };
+  const previous = store.stationDevices[stationId] ?? createSeedDeviceStatus(new Date().toISOString());
   const now = new Date().toISOString();
-  store.deviceStatus = {
-    ...store.deviceStatus,
-    device_id: typeof b.device_id === 'string' && b.device_id ? b.device_id : store.deviceStatus.device_id,
+  store.deviceStatus = store.stationDevices[stationId] = {
+    ...previous,
+    device_id: stationId,
     status: 'ONLINE',
     last_heartbeat_at: now,
-    firmware_mode:
-      b.firmware_mode === 'GATEWAY_READY' ? 'GATEWAY_READY' : store.deviceStatus.firmware_mode,
+    firmware_mode: b.firmware_mode === 'GATEWAY_READY' ? 'GATEWAY_READY' : previous.firmware_mode,
   };
   store.alerts = store.alerts.map((a) =>
-    a.source === 'DEVICE_HEARTBEAT' && !a.acknowledged
+    a.source === 'DEVICE_HEARTBEAT' && a.station_id === stationId && !a.acknowledged
       ? { ...a, acknowledged: true, verification_status: 'Resolved' }
       : a
   );
@@ -2010,25 +2023,26 @@ export function processHeartbeat(
 export function markDeviceOffline(
   store: ServerTelemetryStore,
   actorRole: UserRole,
-  reason = 'Missed scheduled Raspberry Pi 5 gateway heartbeat'
+  reason = 'Missed scheduled Raspberry Pi 5 gateway heartbeat',
+  stationId = store.deviceStatus.device_id
 ): { ok: boolean; deviceStatus: StationDeviceStatus; alert?: IncidentAlert } {
   const now = new Date().toISOString();
-  store.deviceStatus = {
-    ...store.deviceStatus,
-    status: 'OFFLINE',
-  };
+  const previous = store.stationDevices[stationId] ?? { ...store.deviceStatus, device_id: stationId };
+  const deviceStatus = { ...previous, status: 'OFFLINE' as const };
+  if (store.stationDevices[stationId]) store.stationDevices[stationId] = deviceStatus;
+  if (stationId === store.deviceStatus.device_id) store.deviceStatus = deviceStatus;
   let alert: IncidentAlert | undefined;
   if (
     !shouldDebounceAlert(
       store.alerts,
-      { source: 'DEVICE_HEARTBEAT', title: 'Station Offline — Missed Gateway Heartbeat' },
+      { station_id: stationId, source: 'DEVICE_HEARTBEAT', title: 'Station Offline — Missed Gateway Heartbeat' },
       now,
       10
     )
   ) {
     alert = {
-      id: `alt-offline-${Date.now()}`,
-      station_id: store.deviceStatus.device_id,
+      id: `alt-offline-${stationId}-${Date.now()}`,
+      station_id: stationId,
       timestamp: now,
       source: 'DEVICE_HEARTBEAT',
       severity: 'critical',
@@ -2040,9 +2054,9 @@ export function markDeviceOffline(
     };
     store.alerts = [alert, ...store.alerts.slice(0, 99)];
   }
-  appendAuditLog(store, actorRole, 'DEVICE_OFFLINE_DETECTED', store.deviceStatus.device_id, reason);
+  appendAuditLog(store, actorRole, 'DEVICE_OFFLINE_DETECTED', stationId, reason);
   store.lastSyncedAt = now;
-  return { ok: true, deviceStatus: store.deviceStatus, alert };
+  return { ok: true, deviceStatus, alert };
 }
 
 export function updateThresholdsWithAudit(

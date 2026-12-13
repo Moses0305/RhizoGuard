@@ -6,17 +6,21 @@ import express, { type Request, type Response } from 'express';
 import { markDeviceOffline } from './src/server/aiBridge.ts';
 import { openAuthDatabase } from './src/server/authDatabase.ts';
 import { openCaptureDeletions } from './src/server/captureDeletions.ts';
+import { openResearchArchive } from './src/server/researchArchive.ts';
 import { createRhizoGuardApp } from './src/server/createApp.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
-const { app, store, broadcastSseEvent } = createRhizoGuardApp({
+const dataDirectory = path.resolve(process.env.RHIZOGUARD_DATA_DIR || path.join(__dirname, '.rhizoguard'));
+
+const { app, store, broadcastSseEvent, saveMonitoringState } = createRhizoGuardApp({
   isServerless: false,
   port: PORT,
-  authDatabase: openAuthDatabase(path.join(__dirname, '.rhizoguard', 'accounts.sqlite')),
-  captureDeletions: openCaptureDeletions(path.join(__dirname, '.rhizoguard', 'capture-deletions.sqlite')),
+  authDatabase: openAuthDatabase(path.join(dataDirectory, 'accounts.sqlite')),
+  researchArchive: openResearchArchive(path.join(dataDirectory, 'research.sqlite')),
+  captureDeletions: openCaptureDeletions(path.join(dataDirectory, 'capture-deletions.sqlite')),
 });
 
 async function startServer() {
@@ -85,12 +89,13 @@ export class ErrorOverlay extends HTMLElement {}
 
   // Periodic missed-heartbeat watchdog when live hardware gateway mode is active
   setInterval(() => {
-    if (store.deviceStatus.firmware_mode === 'GATEWAY_READY' && store.deviceStatus.status === 'ONLINE') {
-      const elapsedSec = (Date.now() - Date.parse(store.deviceStatus.last_heartbeat_at)) / 1000;
-      if (elapsedSec > store.deviceStatus.offline_threshold_seconds) {
-        const res = markDeviceOffline(store, 'ADMIN', 'Raspberry Pi 5 gateway missed heartbeat window');
-        broadcastSseEvent('device_offline', res);
-      }
+    for (const device of Object.values(store.stationDevices)) {
+      if (device.firmware_mode !== 'GATEWAY_READY' || device.status !== 'ONLINE') continue;
+      const elapsedSec = (Date.now() - Date.parse(device.last_heartbeat_at)) / 1000;
+      if (elapsedSec <= device.offline_threshold_seconds) continue;
+      const result = markDeviceOffline(store, 'ADMIN', 'Raspberry Pi 5 gateway missed heartbeat window', device.device_id);
+      saveMonitoringState();
+      broadcastSseEvent('device_offline', result);
     }
   }, 15000);
 

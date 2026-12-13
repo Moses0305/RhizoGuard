@@ -66,6 +66,7 @@ interface HardwareConsoleViewProps {
   thresholds: AlertThresholds;
   cloudConfig: CloudIntegrationConfig;
   deviceStatus: StationDeviceStatus;
+  stationDevices: Record<string, StationDeviceStatus>;
   latestReading?: SensorReading;
   auditLogs?: AuditLogEntry[];
   viewMode?: DashboardViewMode;
@@ -162,6 +163,7 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
   thresholds,
   cloudConfig,
   deviceStatus,
+  stationDevices,
   latestReading,
   auditLogs: propAuditLogs,
   viewMode = 'field',
@@ -474,7 +476,7 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
     setInjecting(false);
   };
 
-  const triggerVisionEvent = async (status: MangroveHealthStatus) => {
+  const triggerVisionEvent = async (status: Exclude<MangroveHealthStatus, 'UNASSESSED'>) => {
     setInjecting(true);
     const baseSensors = {
       ph: simPh,
@@ -485,7 +487,7 @@ export const HardwareConsoleView: React.FC<HardwareConsoleViewProps> = ({
     };
 
     const configs: Record<
-      MangroveHealthStatus,
+      Exclude<MangroveHealthStatus, 'UNASSESSED'>,
       NonNullable<IngestionPayload['rpi5_vision']>
     > = {
       HEALTHY: {
@@ -657,9 +659,23 @@ def flush_sqlite_queue(conn):
         <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
           <div><dt className="text-xs text-[var(--muted)]">Last contact</dt><dd className="font-semibold">{formatFullTimestamp(deviceStatus.last_heartbeat_at)} PHT</dd></div>
           <div><dt className="text-xs text-[var(--muted)]">Uplink</dt><dd className="font-semibold">{latestReading ? latestReading.connection_type === 'WIFI' ? 'Wi-Fi' : '4G LTE' : 'No reading'}</dd></div>
-          <div><dt className="text-xs text-[var(--muted)]">Battery</dt><dd className="font-semibold">{latestReading ? `${latestReading.power.battery_percent}% · ${latestReading.power.battery_voltage.toFixed(2)} V` : 'No reading'}</dd></div>
+          <div><dt className="text-xs text-[var(--muted)]">Battery</dt><dd className="font-semibold">{latestReading && latestReading.power.measured !== false ? `${latestReading.power.battery_percent}% · ${latestReading.power.battery_voltage.toFixed(2)} V` : 'No reading'}</dd></div>
           <div><dt className="text-xs text-[var(--muted)]">Firmware mode</dt><dd className="font-semibold">{deviceStatus.firmware_mode === 'GATEWAY_READY' ? 'Gateway ready' : 'Simulation'}</dd></div>
         </dl>
+        <ul aria-label="Fixed station gateways" className="grid gap-2 sm:grid-cols-2">
+          {STATIONS.map((station) => {
+            const gateway = stationDevices[station.id];
+            const online = gateway?.status === 'ONLINE';
+            return <li key={station.id} className="rounded-xl border border-[var(--line)] p-3">
+              <p className="text-sm font-semibold">{station.label} · {station.id}</p>
+              <p className="mt-1 flex items-center gap-1.5 text-xs text-[var(--muted)]">
+                {online ? <CircleCheck className="h-4 w-4 text-emerald-600" /> : <CircleOff className="h-4 w-4" />}
+                {gateway ? (online ? 'Online' : 'Offline') : 'Awaiting first heartbeat'}
+                {gateway && <span>· {formatFullTimestamp(gateway.last_heartbeat_at)} PHT</span>}
+              </p>
+            </li>;
+          })}
+        </ul>
         <nav aria-label="Station tools" className="flex flex-wrap gap-2">
           <a href="#station-calibration" className="secondary-action px-3 text-xs font-semibold">Calibration</a>
           <a href="#station-assessment" className="secondary-action px-3 text-xs font-semibold">Site assessment</a>
@@ -1648,6 +1664,7 @@ def flush_sqlite_queue(conn):
                       >
                         <option value="ADMIN">Admin (Full Console)</option>
                         <option value="PERSONNEL">Ranger (Patrol Queue)</option>
+                        <option value="VIEWER">Viewer (read only)</option>
                       </select>
                     </td>
                   </tr>
@@ -1722,6 +1739,7 @@ def flush_sqlite_queue(conn):
               >
                 <option value="PERSONNEL">Ranger</option>
                 <option value="ADMIN">Admin</option>
+                <option value="VIEWER">Viewer (read only)</option>
               </select>
               <button
                 type="submit"
@@ -1760,7 +1778,7 @@ def flush_sqlite_queue(conn):
 
           {rangerEnvLocked ? (
             <p className="text-xs text-slate-600 dark:text-slate-300">
-              The server secret <code className="font-mono">RHIZOGUARD_RANGER_PASSCODE</code> is configured in environment variables for shared Ranger access; individual Ranger accounts can still sign up anytime on the login screen.
+              The server secret <code className="font-mono">RHIZOGUARD_RANGER_PASSCODE</code> is configured in environment variables for shared Ranger access; individual Rangers use the account sign-up form or are enrolled by an Admin.
             </p>
           ) : (
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
@@ -1798,7 +1816,7 @@ def flush_sqlite_queue(conn):
               Session Access Audit Logs (Log Ins &amp; Log Outs)
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-              Complete Asia/Manila date and timestamp history of every Admin and Ranger log in, account signup, and log out.
+              Complete Asia/Manila date and timestamp history of every staff log in, account signup, and log out.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -1836,7 +1854,7 @@ def flush_sqlite_queue(conn):
 
         {authSessionLogs.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-300 dark:border-teal-400/20 px-4 py-5 text-center text-xs text-slate-600 dark:text-slate-400">
-            No {authAuditFilter === 'LOGINS' ? 'log in' : authAuditFilter === 'LOGOUTS' ? 'log out' : 'session'} events recorded yet. Events appear automatically whenever an Admin or Ranger signs in or out.
+            No {authAuditFilter === 'LOGINS' ? 'log in' : authAuditFilter === 'LOGOUTS' ? 'log out' : 'session'} events recorded yet. Events appear automatically whenever a staff member signs in or out.
           </div>
         ) : (
           <div className="table-scroll" tabIndex={0} role="region" aria-label="Scrollable station audit log">
@@ -1862,7 +1880,7 @@ def flush_sqlite_queue(conn):
                       ? 'Account Created'
                       : 'Log In';
                   const roleLabel =
-                    entry.actor_role === 'ADMIN' ? 'Admin' : 'Ranger';
+                    entry.actor_role === 'VIEWER' ? 'Viewer' : entry.actor_role === 'ADMIN' ? 'Admin' : 'Ranger';
                   return (
                     <tr key={entry.id}>
                       <td className="px-3.5 py-2.5 font-mono whitespace-nowrap text-slate-700 dark:text-slate-200">

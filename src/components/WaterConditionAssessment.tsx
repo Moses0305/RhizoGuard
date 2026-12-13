@@ -1,5 +1,6 @@
 import { Activity, AlertTriangle, CheckCircle2, Clock3 } from 'lucide-react';
-import { useId, useMemo, useState } from 'react';
+import { fetchSightingWaterHistory } from '../services/aiClient';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { Area, CartesianGrid, ComposedChart, Line, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import type { AlertThresholds, SensorReading, VisionCapture } from '../types/telemetry';
 import { formatFullTimestamp, formatManilaTime } from '../utils/telemetryLogic';
@@ -19,6 +20,16 @@ export function WaterConditionAssessment({
 }: WaterConditionAssessmentProps) {
   const [view, setView] = useState<'photo' | 'station'>('photo');
   const titleId = useId();
+  const captureId = capture?.id;
+  const [archive, setArchive] = useState<{ id: string; readings: SensorReading[] }>();
+  useEffect(() => {
+    if (!captureId) return;
+    const controller = new AbortController();
+    void fetchSightingWaterHistory(captureId, controller.signal).then((samples) => {
+      if (!controller.signal.aborted) setArchive({ id: captureId, readings: samples });
+    }).catch(() => { /* Recent readings still support the view without an archive response. */ });
+    return () => controller.abort();
+  }, [captureId]);
   const targetStation = capture?.station_id ?? stationId;
   const latest = useMemo(() => targetStation ? latestWaterReading(readings, targetStation) : undefined, [readings, targetStation]);
   const stationReading = !capture || view === 'station' ? latest : undefined;
@@ -27,7 +38,13 @@ export function WaterConditionAssessment({
     timestamp: stationReading.timestamp,
     sensor_snapshot: stationReading.calibrated,
   } : capture, [capture, stationReading]);
-  const assessment = useMemo(() => snapshot && assessWaterAtSighting(snapshot, readings, thresholds), [snapshot, readings, thresholds]);
+  const assessment = useMemo(() => {
+    if (!snapshot) return;
+    const history = !stationReading && archive && archive.id === captureId
+      ? [...new Map([...archive.readings, ...readings].map((reading) => [reading.id, reading])).values()]
+      : readings;
+    return assessWaterAtSighting(snapshot, history, thresholds);
+  }, [snapshot, readings, thresholds, archive, captureId, stationReading]);
   if (!snapshot || !assessment) {
     return (
       <section className="estuarine-glass p-4 space-y-2" aria-labelledby={titleId}>

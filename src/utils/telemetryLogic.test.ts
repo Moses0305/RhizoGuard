@@ -189,12 +189,16 @@ test('computeThesisMetrics calculates precision, average latency, and counts acc
   ];
 
   const metrics = computeThesisMetrics(readings, captures, alerts);
-  assert.equal(metrics.sensorUptimePercent, 100);
+  assert.equal(metrics.validReadingPercent, 100);
   assert.equal(metrics.avgNotificationLatencyMs, 1000);
   assert.equal(metrics.confirmedThreats, 1);
   assert.equal(metrics.falsePositives, 1);
   assert.equal(metrics.resolvedCount, 1);
-  assert.equal(metrics.aiPrecisionPercent, 66.7);
+  assert.equal(metrics.reviewConfirmationPercent, 50);
+  const partial = computeThesisMetrics(readings.slice(0, 1), [], []);
+  assert.equal(partial.validReadingPercent, 100);
+  assert.equal(partial.avgNotificationLatencyMs, null);
+  assert.equal(partial.reviewConfirmationPercent, null);
 });
 
 test('filterVisionCaptures filters accurately across all tabs', () => {
@@ -310,15 +314,15 @@ test('getPlainMetricStatus returns caretaker-friendly labels', () => {
   assert.equal(getPlainMetricStatus('ph', 5.2, DEFAULT_THRESHOLDS).label, 'Too Acidic');
 });
 
-test('getCertaintyLabel formats plain-English certainty', () => {
-  assert.equal(getCertaintyLabel(0.95), 'Very High Certainty (95%)');
-  assert.equal(getCertaintyLabel(0.84), 'High Certainty (84%)');
+test('getCertaintyLabel formats a model score without implying accuracy', () => {
+  assert.equal(getCertaintyLabel(0.95), 'Model score 95%');
+  assert.equal(getCertaintyLabel(0.84), 'Model score 84%');
 });
 
 test('getSanctuaryHealthSummary summarizes healthy, attention, and offline station states', () => {
   const healthy = getSanctuaryHealthSummary(undefined, undefined, [], DEFAULT_THRESHOLDS);
-  assert.equal(healthy.tone, 'healthy');
-  assert.match(healthy.headline, /Sanctuary Healthy/);
+  assert.equal(healthy.tone, 'attention');
+  assert.match(healthy.headline, /Waiting for station readings/);
 
   const offline = getSanctuaryHealthSummary(undefined, undefined, [], DEFAULT_THRESHOLDS, false);
   assert.equal(offline.tone, 'critical');

@@ -41,8 +41,8 @@ test('removed sightings stay deleted after a restart and a stale sync', async (c
   const remove = (baseUrl: string, token: string) => fetch(`${baseUrl}/api/captures/${capture.id}`, {
     method: 'DELETE', headers: { Authorization: `Bearer ${token}` },
   });
-  const assertAbsent = async (baseUrl: string) => {
-    const state = await fetch(`${baseUrl}/api/telemetry/state`).then((response) => response.json());
+  const assertAbsent = async (baseUrl: string, token: string) => {
+    const state = await fetch(`${baseUrl}/api/telemetry/state`, { headers: { Authorization: `Bearer ${token}` } }).then((response) => response.json());
     assert.ok(state.deletedCaptureIds.includes(capture.id));
     assert.ok(state.captures.every((entry: { id: string }) => entry.id !== capture.id));
     assert.ok(state.captures.some((entry: { id: string }) => entry.id === stale.captures[1].id));
@@ -51,10 +51,10 @@ test('removed sightings stay deleted after a restart and a stale sync', async (c
 
   await withServer(async (baseUrl, token) => {
     assert.equal((await remove(baseUrl, token)).status, 200);
-    await assertAbsent(baseUrl);
+    await assertAbsent(baseUrl, token);
   });
   await withServer(async (baseUrl, token) => {
-    await assertAbsent(baseUrl);
+    await assertAbsent(baseUrl, token);
     const sync = await fetch(`${baseUrl}/api/telemetry/sync`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -62,6 +62,6 @@ test('removed sightings stay deleted after a restart and a stale sync', async (c
     });
     assert.equal(sync.status, 200);
     assert.equal((await remove(baseUrl, token)).status, 200);
-    await assertAbsent(baseUrl);
+    await assertAbsent(baseUrl, token);
   });
 });

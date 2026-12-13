@@ -1,3 +1,5 @@
+import { RecordDateFilter } from './RecordDateFilter';
+import { inStationDateRange } from '../utils/recordDates';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { DashboardDialog } from './DashboardDialog';
 import {
@@ -53,6 +55,7 @@ import { VisionBoundingBoxOverlay } from './VisionBoundingBoxOverlay';
 import { WaterConditionAssessment } from './WaterConditionAssessment';
 import { latestWaterReading } from '../utils/waterAssessment';
 import { isPersonBox } from '../utils/personScan';
+import { getStationId, STATIONS, type StationId } from '../utils/stations';
 
 interface VisionMonitorViewProps {
   captures: VisionCapture[];
@@ -64,6 +67,7 @@ interface VisionMonitorViewProps {
   simulation: boolean;
   accountStationId?: string;
   selectedCapture: VisionCapture | null;
+  selectedCaptureReadOnly: boolean;
   viewMode: DashboardViewMode;
   userRole: UserRole;
   onSelectCapture: (capture: VisionCapture | null) => void;
@@ -129,22 +133,25 @@ function resizeImageFileToDataUrl(file: File): Promise<string> {
   });
 }
 
+function formatPhotoPercent(value: number | undefined, scale = 1) {
+  return typeof value === 'number' && Number.isFinite(value) ? `${Math.round(value * scale)}%` : 'Unavailable';
+}
+
 function PhotoAssessmentSummary({ result }: { result: PhotoPredictionPreview }) {
   const healthy = result.predictedCondition === 'HEALTHY';
-  const percentage = (value: number | undefined) => value === undefined ? '—' : `${Math.round(value * 100)}%`;
   const metrics = [
-    { label: 'Discoloration', value: percentage(result.discolorationScore) },
-    { label: 'Estimated leaves', value: result.leafCount ?? '—' },
-    { label: 'Canopy coverage', value: result.canopyCoveragePct === undefined ? '—' : `${result.canopyCoveragePct}%` },
+    { label: 'Discoloration', value: formatPhotoPercent(result.discolorationScore, 100) },
+    { label: 'Estimated leaves', value: result.leafCount ?? 'Unavailable' },
+    { label: 'Canopy coverage', value: formatPhotoPercent(result.canopyCoveragePct) },
   ];
 
   return (
     <section className="estuarine-glass p-4 space-y-3" aria-label="Automatic photo assessment" aria-live="polite">
       <div className="flex flex-wrap items-center gap-2">
         <strong className={`status-tag rounded-full px-2.5 py-1 text-xs ${healthy ? '' : 'text-amber-800 dark:text-amber-200'}`} data-tone={healthy ? undefined : 'warning'}>
-          {healthy ? 'Healthy' : 'Unhealthy'}
+          {healthy ? 'No visible stress flagged' : 'Possible stress flagged'}
         </strong>
-        {result.mangroveStatus && <span className="text-sm font-semibold">{formatHealthStatusLabel(result.mangroveStatus)}</span>}
+        {!healthy && result.mangroveStatus && <span className="text-sm font-semibold">{formatHealthStatusLabel(result.mangroveStatus)}</span>}
       </div>
       <p className="text-sm text-[var(--muted)]">{result.aiAnalysis?.summary}</p>
       <p className="flex items-center gap-2 text-sm">
@@ -167,7 +174,7 @@ function PhotoAssessmentSummary({ result }: { result: PhotoPredictionPreview }) 
           </ul>
         </div>
       )}
-      <p className="text-xs text-[var(--muted)]">Photo estimates for ranger review.</p>
+      <p className="text-xs text-[var(--muted)]">These estimates can vary with lighting and camera angle. Confirm visible changes on site.</p>
     </section>
   );
 }
@@ -182,6 +189,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
   simulation,
   accountStationId,
   selectedCapture,
+  selectedCaptureReadOnly,
   viewMode,
   userRole,
   onSelectCapture,
@@ -191,6 +199,8 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
   onDeleteCapture,
 }) => {
   const [activeFilter, setActiveFilter] = useState<VisionCategoryFilter>('ALL');
+  const [from, setFrom] = useState('');
+  const [through, setThrough] = useState('');
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [modalShowBoxes, setModalShowBoxes] = useState(true);
   const [zoom, setZoom] = useState(1);
@@ -206,6 +216,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
 
   // Ranger & Admin Plant Photo Upload Modal State (AI auto-predicts Healthy vs Unhealthy)
   const [showUploadModal, setShowUploadModal] = useState(false);
+  const [uploadStationId, setUploadStationId] = useState<StationId | ''>('');
   const [uploadImageUrl, setUploadImageUrl] = useState<string>(VISION_IMAGE_PATHS.HEALTHY);
   const [uploadNotes, setUploadNotes] = useState('');
   const [uploadPrediction, setUploadPrediction] = useState<PhotoPredictionPreview | null>(null);
@@ -237,6 +248,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
 
   const isEngineer = viewMode === 'engineer';
   const canReview = userRole === 'ADMIN' || userRole === 'PERSONNEL';
+  const canEditSelected = canReview && !selectedCaptureReadOnly;
 
   const formatProviderLabel = (provider: string | undefined): string => {
     if (provider === 'local') return 'Built-in analysis';
@@ -246,8 +258,8 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
   };
 
   const filteredCaptures = useMemo(
-    () => filterVisionCaptures(captures, activeFilter),
-    [captures, activeFilter]
+    () => filterVisionCaptures(captures, activeFilter).filter((capture) => inStationDateRange(capture.timestamp, from, through)),
+    [captures, activeFilter, from, through]
   );
 
   const runLocalUploadPrediction = async (imageUrl: string, notes: string) => {
@@ -332,6 +344,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
     setUploadPrediction(null);
     setUploadImageUrl(VISION_IMAGE_PATHS.HEALTHY);
     setUploadNotes('');
+    setUploadStationId(getStationId(accountStationId) ?? '');
     setShowUploadModal(true);
   };
 
@@ -362,7 +375,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
 
   const handleSubmitUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canReview || readingUploadPhoto || predictingUpload || !uploadPrediction?.ok) return;
+    if (!canReview || !uploadStationId || uploading || readingUploadPhoto || predictingUpload || !uploadPrediction?.ok) return;
     setUploadError(null);
     setUploading(true);
     try {
@@ -370,8 +383,8 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
         imageDataUrl: uploadImageUrl,
         personScan: uploadPrediction.personScan,
         notes: uploadNotes.trim() || undefined,
-        stationId: accountStationId,
-        sensorSnapshot: accountStationId ? latestWaterReading(readings, accountStationId)?.calibrated : undefined,
+        stationId: uploadStationId,
+        sensorSnapshot: latestWaterReading(readings, uploadStationId)?.calibrated,
         provider: 'local',
       });
       if (!res.ok || !res.capture) {
@@ -558,6 +571,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
             aria-haspopup="dialog" onClick={() => setFiltersOpen(true)}>
             <SlidersHorizontal className="h-4 w-4" /> Filter · {activeCategory}
           </button>
+          <RecordDateFilter from={from} through={through} onFrom={setFrom} onThrough={setThrough} />
           <span className="text-sm text-[var(--muted)]">{filteredCaptures.length} {filteredCaptures.length === 1 ? 'sighting' : 'sightings'}</span>
         </div>
       </div>
@@ -604,7 +618,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
 
             const topBadgeStyles = isCritical
               ? 'bg-rose-800 text-white'
-              : isObservation
+              : isObservation || capture.mangrove_status === 'UNASSESSED'
                 ? 'bg-cyan-800 text-white'
                 : isHealthy
                   ? 'bg-emerald-800 text-white'
@@ -820,7 +834,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 </p>
               </div>
               <div className="inspection-tools flex flex-wrap items-center gap-2">
-                {canReview && (
+                {canEditSelected && (
                   <>
                     <button
                       type="button"
@@ -906,7 +920,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 <section className="estuarine-glass p-4 space-y-2" aria-label="Person detection">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="flex items-center gap-2 font-semibold"><UserRound className="h-4 w-4" /> Person detection</h4>
-                    {canReview && <button type="button" className="secondary-action px-3 text-xs font-semibold"
+                    {canEditSelected && <button type="button" className="secondary-action px-3 text-xs font-semibold"
                       onClick={() => void handlePersonRescan(selectedCapture)} disabled={scanningPeople !== null}>
                       {scanningPeople === selectedCapture.id ? 'Scanning…' : selectedCapture.person_scan_model ? 'Scan again' : 'Scan for people'}
                     </button>}
@@ -1014,7 +1028,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 </details>
               </div>
 
-              {/* Right: Structured AI Assessment, Highlights, Water Conditions & Verification */}
+              {/* Right: Visible-condition estimates, Highlights, Water Conditions & Verification */}
               <div className="lg:col-span-5 space-y-5">
                 {(selectedCapture.ai_assessment ||
                   selectedCapture.discoloration_score !== undefined ||
@@ -1023,21 +1037,16 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                   <div className="rounded-xl estuarine-glass p-4 space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                        Structured AI Assessment
+                        Photo estimates
                       </h4>
                       <span
                         className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-                          (selectedCapture.ai_assessment?.predicted_condition ??
-                            selectedCapture.plant_condition ??
-                            (selectedCapture.mangrove_status === 'HEALTHY' ? 'HEALTHY' : 'UNHEALTHY')) ===
-                          'HEALTHY'
+                          selectedCapture.mangrove_status === 'HEALTHY'
                             ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                             : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                         }`}
                       >
-                        {selectedCapture.ai_assessment?.predicted_condition ??
-                          selectedCapture.plant_condition ??
-                          (selectedCapture.mangrove_status === 'HEALTHY' ? 'HEALTHY' : 'UNHEALTHY')}
+                        {formatHealthStatusLabel(selectedCapture.mangrove_status)}
                       </span>
                     </div>
 
@@ -1047,33 +1056,26 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                           Discoloration Score
                         </span>
                         <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
-                          {Math.round(100 * (
-                            selectedCapture.ai_assessment?.discoloration_score ??
-                            selectedCapture.discoloration_score ??
-                            0
-                          ))}%
+                          {formatPhotoPercent(selectedCapture.ai_assessment?.discoloration_score ?? selectedCapture.discoloration_score, 100)}
                         </span>
                       </div>
                       <div className="rounded-lg bg-white/60 dark:bg-[#07171C]/70 p-2.5 border border-emerald-900/10 dark:border-teal-400/15">
                         <span className="block text-[11px] text-slate-500 dark:text-slate-400">
-                          Confidence
+                          Model score
                         </span>
                         <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
-                          {Math.round(
-                            (selectedCapture.ai_assessment?.confidence ?? selectedCapture.confidence) *
-                              100
-                          )}
-                          %
+                          {selectedCapture.mangrove_status === 'UNASSESSED' ? 'Unavailable' :
+                            formatPhotoPercent(selectedCapture.ai_assessment?.confidence ?? selectedCapture.confidence, 100)}
                         </span>
                       </div>
                       <div className="rounded-lg bg-white/60 dark:bg-[#07171C]/70 p-2.5 border border-emerald-900/10 dark:border-teal-400/15">
                         <span className="block text-[11px] text-slate-500 dark:text-slate-400">
-                          Leaf Count
+                          Estimated leaf count
                         </span>
                         <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
                           {selectedCapture.ai_assessment?.leaf_count ??
                             selectedCapture.leaf_count ??
-                            '—'}
+                            'Unavailable'}
                         </span>
                       </div>
                       <div className="rounded-lg bg-white/60 dark:bg-[#07171C]/70 p-2.5 border border-emerald-900/10 dark:border-teal-400/15">
@@ -1081,10 +1083,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                           Canopy Coverage
                         </span>
                         <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
-                          {selectedCapture.ai_assessment?.canopy_coverage ??
-                            selectedCapture.canopy_coverage_pct ??
-                            '—'}
-                          %
+                          {formatPhotoPercent(selectedCapture.ai_assessment?.canopy_coverage ?? selectedCapture.canopy_coverage_pct)}
                         </span>
                       </div>
                     </div>
@@ -1094,7 +1093,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                       <span className="font-mono font-semibold">
                         {selectedCapture.ai_assessment?.model_version ??
                           selectedCapture.model_version ??
-                          'rhizoguard-edge-rgb-v1'}
+                          'Unavailable'}
                       </span>
                     </div>
 
@@ -1160,7 +1159,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                   showConductivity={isEngineer}
                 />
 
-                {canReview ? (
+                {canEditSelected ? (
                   <div className="rounded-xl estuarine-glass p-4">
                     <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                       {isEngineer ? 'LGU Verification & Thesis Evaluation' : 'Ranger & LGU Verification'}
@@ -1259,7 +1258,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                     Add Rhizophora apiculata Photo
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Upload a mangrove photo—AI automatically predicts Healthy vs Unhealthy indicators and generates structured care guidance.
+                    Choose a station and photo to review visible indicators and suggested field checks.
                   </p>
                 </div>
               </div>
@@ -1275,6 +1274,21 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
             </div>
 
             <form onSubmit={(e) => void handleSubmitUpload(e)} className="p-5 space-y-4">
+              <div className="space-y-1.5">
+                <label htmlFor="upload-station" className="block text-sm font-semibold">Photo station</label>
+                <select
+                  id="upload-station"
+                  required
+                  disabled={uploading}
+                  value={uploadStationId}
+                  onChange={(event) => setUploadStationId(getStationId(event.target.value) ?? '')}
+                  className="secondary-action w-full px-3 text-sm"
+                >
+                  <option value="" disabled>Select the station where the photo was taken</option>
+                  {STATIONS.map(({ id, label }) => <option key={id} value={id}>{label} ({id})</option>)}
+                </select>
+              </div>
+
               {/* Image Picker & Quick Samples */}
               <div className="rounded-xl border border-slate-200 dark:border-teal-400/20 bg-white/70 dark:bg-[#0B2027]/70 p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1408,7 +1422,7 @@ export const VisionMonitorView: React.FC<VisionMonitorViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={uploading || readingUploadPhoto || predictingUpload || !uploadPrediction?.ok}
+                  disabled={uploading || !uploadStationId || readingUploadPhoto || predictingUpload || !uploadPrediction?.ok}
                   className={`inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-xs font-bold text-white shadow-sm disabled:opacity-60 transition-colors ${
                     uploadPrediction?.predictedCondition === 'UNHEALTHY'
                       ? 'bg-amber-600 hover:bg-amber-500'

@@ -203,7 +203,7 @@ export function classifyMangroveFromPixels(
         'Intact prop root lattice with minimal leaf discoloration',
       ],
       summary:
-        'Edge visual check predicts a healthy Rhizophora apiculata canopy with dense green foliage and minimal stress indicators.',
+        'The photo shows dense green foliage with few visible stress indicators.',
     };
   }
 
@@ -250,7 +250,7 @@ export function classifyMangroveFromPixels(
         'Exposed brown woody stem area with reduced surrounding foliage',
       ],
       summary:
-        'Visual indicator check predicts UNHEALTHY (broken branch / prop root damage) needing urgent ranger inspection.',
+        'The photo or field notes suggest possible branch or root damage. Inspect the area to confirm.',
     };
   }
 
@@ -270,7 +270,7 @@ export function classifyMangroveFromPixels(
         'Canopy openness exceeds expected healthy Rhizophora baseline',
       ],
       summary:
-        'Visual indicator check predicts UNHEALTHY — Leaf Loss / Canopy Thinning needing nutrient & tidal review.',
+        'The image suggests possible canopy thinning. Compare it with an earlier photo taken from the same viewpoint.',
     };
   }
 
@@ -297,7 +297,7 @@ export function classifyMangroveFromPixels(
         'Woody stem / dark root shadow exposure suggests structural damage',
       ],
       summary:
-        'AI visual-indicator check predicts UNHEALTHY — Physical Branch / Root Stress (low green canopy & high woody exposure).',
+        'The image shows low green cover and exposed wood. Inspect the site to check for broken branches or roots.',
     };
   }
 
@@ -317,7 +317,7 @@ export function classifyMangroveFromPixels(
         `Elevated chlorotic yellow/brown foliage pixel ratio (${Math.round(yellowBrownRatio * 100)}%)`,
         `Chlorophyll green canopy share measured at ${Math.round(greenRatio * 100)}%`,
       ],
-      summary: `AI visual-indicator check predicts UNHEALTHY — Yellowing / Leaf Discoloration (${Math.round(disScore * 100)}% discoloration index).`,
+      summary: `Possible yellowing or leaf discoloration (${Math.round(disScore * 100)}% discoloration index).`,
     };
   }
 
@@ -337,7 +337,7 @@ export function classifyMangroveFromPixels(
         'Sparse foliage density suggests leaf loss or canopy thinning',
       ],
       summary:
-        'AI visual-indicator check predicts UNHEALTHY — Leaf Loss / Canopy Thinning (sparse green leaf density).',
+        'The photo shows sparse green foliage. Compare it with an earlier photo to check for canopy thinning.',
     };
   }
 
@@ -358,6 +358,6 @@ export function classifyMangroveFromPixels(
       `Strong healthy green canopy signal (${Math.round(greenRatio * 100)}% green foliage pixels)`,
       `Low discoloration score (${disScore.toFixed(2)}) across visible Rhizophora leaves`,
     ],
-    summary: `AI visual-indicator check predicts HEALTHY Rhizophora apiculata canopy (${Math.round(conf * 100)}% confidence, ${Math.max(72, canopyCoveragePct)}% canopy coverage).`,
+    summary: `The photo shows mostly green foliage with an estimated ${Math.max(72, canopyCoveragePct)}% canopy coverage.`,
   };
 }
